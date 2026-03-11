@@ -1,0 +1,100 @@
+/* /client/src/index.css */
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
+
+/* --- 1. SNAPFOLIO DESIGN SYSTEM (Variables) --- */
+:root {
+  /* Core Colors */
+  --bg-color: #f8fafc;        /* Very light, cool grey for the main background */
+  --surface-color: #ffffff;   /* Pure white for cards and modals */
+  
+  /* Typography */
+  --text-primary: #0f172a;    /* Rich slate for headings */
+  --text-secondary: #64748b;  /* Muted grey for descriptions and dates */
+  
+  /* Brand Accents */
+  --brand-accent: #4f46e5;    /* Premium Indigo for primary buttons */
+  --brand-accent-hover: #4338ca; 
+  
+  /* Borders & Shadows */
+  --border-subtle: rgba(15, 23, 42, 0.05);
+  --shadow-sm: 0 1px 3px rgba(0,0,0,0.05), 0 1px 2px rgba(0,0,0,0.02);
+  --shadow-hover: 0 20px 25px -5px rgba(0, 0, 0, 0.05), 0 10px 10px -5px rgba(0, 0, 0, 0.02);
+}
+
+/* --- 2. GLOBAL STYLES --- */
+body {
+  background-color: var(--bg-color);
+  font-family: 'Inter', sans-serif;
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased; /* Makes fonts look sharper on Mac/iOS */
+}
+
+/* Override Bootstrap's default text colors */
+.text-muted { color: var(--text-secondary) !important; }
+h1, h2, h3, h4, h5, h6 { color: var(--text-primary); }
+
+/* --- 3. PREMIUM CARD STYLING --- */
+.event-card {
+  background-color: var(--surface-color);
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 16px;
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
+  transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.event-card:hover {
+  transform: translateY(-4px);
+  box-shadow: var(--shadow-hover) !important;
+}
+
+/* The visual banner at the top of the event card */
+.card-img-placeholder {
+  height: 140px;
+  /* A very subtle, high-end mesh gradient */
+  background: linear-gradient(135deg, #e2e8f0 0%, #cbd5e1 100%);
+  position: relative;
+}
+
+/* --- 4. BUTTON & COMPONENT OVERRIDES --- */
+.btn-dark {
+  background-color: var(--text-primary);
+  border-color: var(--text-primary);
+}
+
+.btn-primary {
+  background-color: var(--brand-accent);
+  border-color: var(--brand-accent);
+}
+
+.btn-primary:hover {
+  background-color: var(--brand-accent-hover);
+  border-color: var(--brand-accent-hover);
+}
+
+/* Floating Action Button for Mobile */
+@media (max-width: 768px) {
+  .mobile-fab {
+    position: fixed;
+    bottom: 30px;
+    right: 30px;
+    border-radius: 50px;
+    padding: 15px 20px;
+    z-index: 1000;
+    box-shadow: 0 10px 15px rgba(0,0,0,0.15);
+  }
+  .desktop-create-btn { display: none !important; }
+}
+
+/* --- 5. ANIMATIONS --- */
+.skeleton-box {
+  background: #e2e8f0;
+  border-radius: 8px;
+  animation: pulse 1.5s infinite;
+}
+
+@keyframes pulse {
+  0% { opacity: 1; }
+  50% { opacity: 0.5; }
+  100% { opacity: 1; }
+}

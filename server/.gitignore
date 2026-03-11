@@ -1,0 +1,18 @@
+google-credentials.json
+# Node modules
+node_modules/
+client/node_modules/
+server/node_modules/
+
+# Environment Variables (CRITICAL SECURITY)
+.env
+.env.local
+server/.env
+client/.env
+
+# Build directories
+client/dist/
+client/build/
+
+# OS Files
+.DS_Store
