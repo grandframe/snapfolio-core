@@ -43,8 +43,8 @@ const Auth = ({ setStudio }) => {
         toast.success(data.message, { id: toastId });
 
         if (isLogin) {
-          localStorage.setItem('snapfolio_studio', JSON.stringify(data.studio));
-          localStorage.setItem('snapfolio_token', data.token);
+          localStorage.setItem('picfolio_studio', JSON.stringify(data.studio));
+          localStorage.setItem('picfolio_token', data.token);
           setStudio(data.studio);
         } else {
           setIsLogin(true);
@@ -62,7 +62,7 @@ const Auth = ({ setStudio }) => {
         <Card.Body className="p-5">
           <div className="text-center mb-4">
             <FaCameraRetro size={40} className="text-primary mb-2" />
-            <h3 className="fw-bold">Snapfolio SaaS</h3>
+            <h3 className="fw-bold">Picfolio SaaS</h3>
             <p className="text-muted small">
               {isForgotPassword 
                 ? 'Reset your password.' 

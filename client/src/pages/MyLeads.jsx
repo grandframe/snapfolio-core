@@ -10,7 +10,7 @@ const MyLeads = () => {
 
     useEffect(() => {
         const fetchLeads = async () => {
-            const token = localStorage.getItem('snapfolio_token');
+            const token = localStorage.getItem('picfolio_token');
             try {
                 const response = await fetch(`${import.meta.env.VITE_API_URL}/api/studios/leads`, {
                     headers: { 'Authorization': `Bearer ${token}` }
@@ -61,7 +61,7 @@ const MyLeads = () => {
         const url = window.URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `Snapfolio_Leads_${new Date().toISOString().split('T')[0]}.csv`;
+        a.download = `Picfolio_Leads_${new Date().toISOString().split('T')[0]}.csv`;
         a.click();
         window.URL.revokeObjectURL(url);
         toast.success("CSV Exported successfully!");

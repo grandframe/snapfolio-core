@@ -8,8 +8,8 @@ const NavigationBar = ({ studio, setStudio }) => {
     const location = useLocation();
 
     const handleLogout = () => {
-        localStorage.removeItem('snapfolio_token');
-        localStorage.removeItem('snapfolio_studio');
+        localStorage.removeItem('picfolio_token');
+        localStorage.removeItem('picfolio_studio');
         setStudio(null);
         navigate('/auth');
     };
@@ -22,7 +22,7 @@ const NavigationBar = ({ studio, setStudio }) => {
             <Container>
                 {/* BRAND LOGO */}
                 <Navbar.Brand as={Link} to="/" className="d-flex align-items-center gap-2 fw-bold fs-4 text-dark">
-                    <FaCameraRetro className="text-primary" /> Snapfolio
+                    <FaCameraRetro className="text-primary" /> Picfolio
                 </Navbar.Brand>
                 
                 <Navbar.Toggle aria-controls="basic-navbar-nav" className="border-0 shadow-none" />

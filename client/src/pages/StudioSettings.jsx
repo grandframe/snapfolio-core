@@ -4,7 +4,7 @@ import { FaUserEdit, FaLock, FaPalette, FaBell, FaExclamationTriangle, FaShieldA
 import toast from 'react-hot-toast';
 
 const StudioSettings = ({ setStudio }) => {
-    const [studioData, setStudioData] = useState(JSON.parse(localStorage.getItem('snapfolio_studio') || '{}'));
+    const [studioData, setStudioData] = useState(JSON.parse(localStorage.getItem('picfolio_studio') || '{}'));
     
     // Form States
     const [profileForm, setProfileForm] = useState({ 
@@ -31,7 +31,7 @@ const StudioSettings = ({ setStudio }) => {
         const toastId = toast.loading('Saving profile...');
 
         try {
-            const token = localStorage.getItem('snapfolio_token');
+            const token = localStorage.getItem('picfolio_token');
             const response = await fetch(`${import.meta.env.VITE_API_URL}/api/studios/settings`, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
@@ -42,7 +42,7 @@ const StudioSettings = ({ setStudio }) => {
 
             toast.success('Profile updated successfully!', { id: toastId });
             const updatedStudio = { ...studioData, ...profileForm };
-            localStorage.setItem('snapfolio_studio', JSON.stringify(updatedStudio));
+            localStorage.setItem('picfolio_studio', JSON.stringify(updatedStudio));
             setStudio(updatedStudio);
         } catch (error) {
             toast.error(error.message, { id: toastId });
@@ -60,7 +60,7 @@ const StudioSettings = ({ setStudio }) => {
         const toastId = toast.loading('Updating password...');
 
         try {
-            const token = localStorage.getItem('snapfolio_token');
+            const token = localStorage.getItem('picfolio_token');
             const response = await fetch(`${import.meta.env.VITE_API_URL}/api/studios/settings/password`, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
@@ -85,7 +85,7 @@ const StudioSettings = ({ setStudio }) => {
         const toastId = toast.loading('Saving branding...');
 
         try {
-            const token = localStorage.getItem('snapfolio_token');
+            const token = localStorage.getItem('picfolio_token');
             const response = await fetch(`${import.meta.env.VITE_API_URL}/api/studios/settings`, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
@@ -97,7 +97,7 @@ const StudioSettings = ({ setStudio }) => {
 
             toast.success('Branding preferences saved!', { id: toastId });
             const updatedStudio = { ...studioData, ...brandForm };
-            localStorage.setItem('snapfolio_studio', JSON.stringify(updatedStudio));
+            localStorage.setItem('picfolio_studio', JSON.stringify(updatedStudio));
             setStudio(updatedStudio);
         } catch (error) {
             toast.error(error.message, { id: toastId });
@@ -208,7 +208,7 @@ const StudioSettings = ({ setStudio }) => {
                                                 <Col md={6}>
                                                     <Form.Group>
                                                         <Form.Label className="small fw-bold text-muted">Gallery Watermark Text</Form.Label>
-                                                        <Form.Control type="text" value={brandForm.watermark_text} onChange={(e) => setBrandForm({...brandForm, watermark_text: e.target.value})} className="bg-light border-0 py-2" placeholder="e.g. Snapfolio" />
+                                                        <Form.Control type="text" value={brandForm.watermark_text} onChange={(e) => setBrandForm({...brandForm, watermark_text: e.target.value})} className="bg-light border-0 py-2" placeholder="e.g. Picfolio" />
                                                     </Form.Group>
                                                 </Col>
                                             </Row>
@@ -253,7 +253,7 @@ const StudioSettings = ({ setStudio }) => {
                                 <Card className="border-0 shadow-sm rounded-4 bg-white mb-4">
                                     <Card.Body className="p-4 p-md-5">
                                         <h4 className="fw-bold mb-1">Email Notifications</h4>
-                                        <p className="text-muted small mb-4 pb-3 border-bottom">Control what emails Snapfolio sends you.</p>
+                                        <p className="text-muted small mb-4 pb-3 border-bottom">Control what emails Picfolio sends you.</p>
                                         
                                         <Form>
                                             <Form.Check type="switch" id="notif-1" label="Low Credit Alerts (Recommended)" defaultChecked className="mb-3 fw-semibold text-dark" />

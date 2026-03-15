@@ -1,7 +1,7 @@
 /* /client/src/index.css */
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
 
-/* --- 1. SNAPFOLIO DESIGN SYSTEM (Variables) --- */
+/* --- 1. PICFOLIO DESIGN SYSTEM (Variables) --- */
 :root {
   /* Core Colors */
   --bg-color: #f8fafc;        /* Very light, cool grey for the main background */

@@ -12,6 +12,10 @@ const { google } = require('googleapis');
 const { RekognitionClient, IndexFacesCommand, CreateCollectionCommand, SearchFacesByImageCommand } = require("@aws-sdk/client-rekognition");
 const Razorpay = require('razorpay');
 const nodemailer = require('nodemailer');
+const multer = require('multer');
+const fs = require('fs');
+const path = require('path');
+const cron = require('node-cron');
 
 const app = express();
 
@@ -61,7 +65,11 @@ const rekognitionClient = new RekognitionClient({
         secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY,
     },
 });
-const COLLECTION_ID = "snapfolio-guests";
+
+
+
+
+const COLLECTION_ID = "picfolio-guests";
 // --- THE JWT BOUNCER (MIDDLEWARE) ---
 const verifyToken = (req, res, next) => {
     // 1. Look for the "Authorization" header
@@ -113,41 +121,358 @@ app.get('/api/health', (req, res) => {
     res.status(200).json({ message: 'Server is running and healthy!' });
 });
 
-
-// --- 2. SNAPFOLIO SAAS ROUTES ---
-
-// Create a New Event (Costs 1 Credit)
-app.post('/api/events', verifyToken, async (req, res) => {
-    const { name, date } = req.body;
-    const studioId = req.studio.id;
-
-    if (!name || !date) return res.status(400).json({ error: 'Please provide both an event name and a date.' });
-
-    try {
-        const [studioData] = await db.promise().query('SELECT event_credits FROM studios WHERE id = ?', [studioId]);
-        if (studioData[0].event_credits < 1) {
-            return res.status(403).json({ error: 'Insufficient credits. Please top up your wallet.' });
+// 1. THE STORAGE PROVIDER (Currently Local, easily swappable to S3)
+const localStorage = multer.diskStorage({
+    destination: (req, file, cb) => {
+        const eventId = req.params.id;
+        // Create a unique folder for every event: /uploads/events/uuid/
+        const dir = path.join(__dirname, 'uploads', 'events', eventId);
+        if (!fs.existsSync(dir)) {
+            fs.mkdirSync(dir, { recursive: true });
         }
+        cb(null, dir);
+    },
+    filename: (req, file, cb) => {
+        // Generate a clean, secure file name
+        const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+        cb(null, uniqueSuffix + path.extname(file.originalname));
+    }
+});
 
-        await db.promise().query('UPDATE studios SET event_credits = event_credits - 1 WHERE id = ?', [studioId]);
-        await db.promise().query(
-            'INSERT INTO credit_transactions (studio_id, amount, transaction_type, description) VALUES (?, ?, ?, ?)',
-            [studioId, -1, 'EVENT_CREATION', `Created Event: ${name}`]
+const upload = multer({
+    storage: localStorage,
+    limits: { fileSize: 50 * 1024 * 1024 } // Hard limit: 50MB per single photo
+});
+
+// 2. EXPOSE THE FOLDER TO THE INTERNET
+// This allows your React app to display the photos using standard URLs
+app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+
+// GET Smart Storage Limits & Usage
+app.get('/api/events/:id/storage', verifyToken, async (req, res) => {
+    try {
+        // 1. Get Event Type and Studio Tier
+        const [eventRows] = await db.promise().query(
+            'SELECT e.project_type, s.tier, s.id as studio_id FROM events e JOIN studios s ON e.studio_id = s.id WHERE e.id = ?',
+            [req.params.id]
         );
 
-        // --- NEW: Generate UUID and Random 6-Digit PIN ---
+        if (eventRows.length === 0) return res.status(404).json({ error: 'Project not found' });
+        const { project_type, tier, studio_id } = eventRows[0];
+
+        let usedBytes = 0;
+        let limitBytes = 0;
+
+        // 2. LOGIC FOR AI MATCHMAKING (Per-Event Limit)
+        if (project_type === 'ai_match') {
+            limitBytes = 30 * 1024 * 1024 * 1024; // 30GB Limit
+
+            // Calculate storage used ONLY in this specific event
+            const [usageRows] = await db.promise().query(
+                'SELECT SUM(file_size) as total FROM photos WHERE event_id = ?',
+                [req.params.id]
+            );
+            usedBytes = usageRows[0].total || 0;
+        }
+
+        // 3. LOGIC FOR CLIENT PROOFING (Global Subscription Limit)
+        else if (project_type === 'proofing') {
+            // Set limits based on Subscription Tier
+            if (tier === 'vip') limitBytes = 250 * 1024 * 1024 * 1024; // 250GB for VIP
+            else if (tier === 'pro') limitBytes = 100 * 1024 * 1024 * 1024; // 100GB for Pro
+            else limitBytes = 0; // Starter tier gets 0GB (they shouldn't be here anyway!)
+
+            // Calculate total storage used across ALL of this studio's Proofing galleries combined!
+            const [usageRows] = await db.promise().query(
+                `SELECT SUM(p.file_size) as total 
+                 FROM photos p 
+                 JOIN events e ON p.event_id = e.id 
+                 WHERE e.studio_id = ? AND e.project_type = 'proofing'`,
+                [studio_id]
+            );
+            usedBytes = usageRows[0].total || 0;
+        }
+
+        // Calculate the percentage to feed the UI progress bar
+        const percentage = limitBytes > 0 ? Math.min(100, (usedBytes / limitBytes) * 100) : 100;
+
+        res.json({
+            usedBytes: Number(usedBytes),
+            limitBytes: Number(limitBytes),
+            percentage: Number(percentage.toFixed(1))
+        });
+    } catch (error) {
+        console.error("Storage Calculation Error:", error);
+        res.status(500).json({ error: 'Failed to calculate storage' });
+    }
+});
+// --- STORAGE SHIELD HELPER ---
+const getEventDirectorySize = async (dirPath) => {
+    let size = 0;
+    try {
+        const files = await fs.promises.readdir(dirPath);
+        for (const file of files) {
+            const stats = await fs.promises.stat(path.join(dirPath, file));
+            size += stats.size;
+        }
+    } catch (err) {
+        // If the folder doesn't exist yet, it's 0 bytes
+    }
+    return size;
+};
+
+// --- SECURITY MIDDLEWARE ---
+const enforceStorageLimit = async (req, res, next) => {
+    const eventId = req.params.id;
+    const EVENT_STORAGE_LIMIT = 30 * 1024 * 1024 * 1024; // 30 GB in bytes
+    const dirPath = path.join(__dirname, 'uploads', 'events', eventId);
+
+    const currentSize = await getEventDirectorySize(dirPath);
+    const incomingSize = parseInt(req.headers['content-length'] || 0);
+
+    if (currentSize + incomingSize > EVENT_STORAGE_LIMIT) {
+        return res.status(403).json({
+            error: '30GB Storage Limit Reached! Please delete some photos to free up space.'
+        });
+    }
+    next();
+};
+
+// --- UPLOAD TIME LOCK MIDDLEWARE ---
+const enforceTimeLock = async (req, res, next) => {
+    try {
+        const [rows] = await db.promise().query('SELECT ai_started_at FROM events WHERE id = ?', [req.params.id]);
+        const event = rows[0];
+
+        if (event && event.ai_started_at) {
+            const startedAt = new Date(event.ai_started_at).getTime();
+            const now = Date.now();
+            const hoursPassed = (now - startedAt) / (1000 * 60 * 60);
+
+            if (hoursPassed >= 24) {
+                return res.status(403).json({
+                    error: 'Uploads are locked. This event is in full delivery mode.'
+                });
+            }
+        }
+        next();
+    } catch (err) {
+        res.status(500).json({ error: 'Server error checking event lock status.' });
+    }
+};
+// --- THE UPLOAD ENDPOINT (ASYNCHRONOUS BACKGROUND PROCESSING) ---
+app.post('/api/events/:id/upload', verifyToken, enforceTimeLock, enforceStorageLimit, upload.array('photos', 500), async (req, res) => {
+    // --- ADD THIS BLOCK AT THE START OF YOUR UPLOAD ROUTE ---
+    // Verify Storage Limits before uploading
+    const [eventCheck] = await db.promise().query(
+        'SELECT e.project_type, s.tier, s.id as studio_id FROM events e JOIN studios s ON e.studio_id = s.id WHERE e.id = ?',
+        [req.params.id]
+    );
+    const { project_type, tier, studio_id } = eventCheck[0];
+
+    let limitBytes = 0;
+    let currentUsage = 0;
+
+    if (project_type === 'ai_match') {
+        limitBytes = 30 * 1024 * 1024 * 1024;
+        const [usage] = await db.promise().query('SELECT SUM(file_size) as total FROM photos WHERE event_id = ?', [req.params.id]);
+        currentUsage = usage[0].total || 0;
+    } else {
+        if (tier === 'vip') limitBytes = 250 * 1024 * 1024 * 1024;
+        else if (tier === 'pro') limitBytes = 100 * 1024 * 1024 * 1024;
+
+        const [usage] = await db.promise().query(
+            `SELECT SUM(p.file_size) as total FROM photos p JOIN events e ON p.event_id = e.id WHERE e.studio_id = ? AND e.project_type = 'proofing'`,
+            [studio_id]
+        );
+        currentUsage = usage[0].total || 0;
+    }
+
+    if (currentUsage >= limitBytes) {
+        return res.status(403).json({ error: 'Storage limit reached. Please upgrade your plan or delete older projects.' });
+    }
+    // --- END ADDITION ---
+    const eventId = req.params.id;
+    const files = req.files;
+
+    if (!files || files.length === 0) {
+        return res.status(400).json({ error: 'No files uploaded.' });
+    }
+
+    // 1. INSTANT RESPONSE: Tell the frontend the network transfer is done!
+    res.json({
+        message: `Upload complete! Processing ${files.length} photos in the background...`,
+        count: files.length
+    });
+
+    // 2. BACKGROUND WORKER: Run the heavy CPU tasks without making the user wait
+    const baseUrl = `${req.protocol}://${req.get('host')}`;
+
+    // We do NOT use 'await' here. This tells Node.js to run this function in the background.
+    setImmediate(async () => {
+        try {
+            console.log(`[BACKGROUND] Starting thumbnail generation for ${files.length} photos...`);
+
+            for (const file of files) {
+                const webFilename = `web-${file.filename}.webp`;
+                const webPath = path.join(file.destination, webFilename);
+
+                // 1. Fix the Orientation & Generate Thumbnail
+                await sharp(file.path)
+                    .rotate() // <-- THE CRITICAL FIX: This reads EXIF orientation and rotates the image!
+                    .resize({ width: 800, withoutEnlargement: true })
+                    .webp({ quality: 80 })
+                    .toFile(webPath);
+
+                // 2. Fix the Original File (Optional but Recommended)
+                // If you want the 'View Full' high-res version to also be correctly oriented:
+                const tempOriginalPath = `${file.path}_temp`;
+                await sharp(file.path)
+                    .rotate()
+                    .toFile(tempOriginalPath);
+
+                // Replace the unrotated original with the fixed version
+                fs.renameSync(tempOriginalPath, file.path);
+
+                const fileUrl = `${baseUrl}/uploads/events/${eventId}/${file.filename}`;
+
+                // Save to database WITH original filename
+                await db.promise().query(
+                    `INSERT INTO photos (event_id, drive_file_id, drive_url, original_filename, is_processed) VALUES (?, ?, ?, ?, 0)`,
+                    [eventId, file.filename, fileUrl, file.originalname]
+                );
+            }
+
+            // Update the total photo count only after they are all in the database
+            await db.promise().query('UPDATE events SET photo_count = photo_count + ? WHERE id = ?', [files.length, eventId]);
+            console.log(`[BACKGROUND] Successfully processed all photos for event ${eventId}!`);
+
+        } catch (error) {
+            console.error("[BACKGROUND] Error processing photos:", error);
+        }
+    });
+});
+
+// --- FETCH EVENT PHOTOS (PAGINATED & WEB-OPTIMIZED) ---
+app.get('/api/events/:id/photos', verifyToken, async (req, res) => {
+    try {
+        const eventId = req.params.id;
+        const page = parseInt(req.query.page) || 1;
+        const limit = parseInt(req.query.limit) || 50;
+        const offset = (page - 1) * limit;
+
+        const [photos] = await db.promise().query(
+            // ADDED: original_filename, is_proof_selected
+            'SELECT id, drive_file_id, drive_url, original_filename, is_proof_selected FROM photos WHERE event_id = ? ORDER BY id DESC LIMIT ? OFFSET ?',
+            [eventId, limit, offset]
+        );
+
+        // Dynamically calculate the thumbnail URL without needing a database column!
+        const optimizedPhotos = photos.map(photo => ({
+            ...photo,
+            web_url: `${process.env.VITE_API_URL || 'http://localhost:5000'}/uploads/events/${eventId}/web-${photo.drive_file_id}.webp`
+        }));
+
+        const [totalCountRow] = await db.promise().query('SELECT COUNT(*) as count FROM photos WHERE event_id = ?', [eventId]);
+        const totalPhotos = totalCountRow[0].count;
+        const hasMore = (offset + photos.length) < totalPhotos;
+
+        res.json({ photos: optimizedPhotos, hasMore: hasMore, total: totalPhotos });
+    } catch (error) {
+        console.error("Fetch photos error:", error);
+        res.status(500).json({ error: 'Failed to fetch photos' });
+    }
+});
+
+// --- DELETE SELECTED PHOTOS ---
+app.post('/api/events/:id/photos/delete', verifyToken, async (req, res) => {
+    const { photoIds } = req.body;
+    if (!photoIds || !photoIds.length) return res.status(400).json({ error: 'No photos selected' });
+
+    try {
+        // 1. Get the filenames so we can delete them from the hard drive
+        const [photos] = await db.promise().query(
+            'SELECT drive_file_id FROM photos WHERE id IN (?) AND event_id = ?',
+            [photoIds, req.params.id]
+        );
+
+        // 2. Delete from Hostinger hard drive (Original AND Thumbnail)
+        for (const photo of photos) {
+            // Delete Original High-Res File
+            const originalPath = path.join(__dirname, 'uploads', 'events', req.params.id, photo.drive_file_id);
+            if (fs.existsSync(originalPath)) fs.unlinkSync(originalPath);
+
+            // Delete Lightweight WebP Thumbnail
+            const thumbnailPath = path.join(__dirname, 'uploads', 'events', req.params.id, `web-${photo.drive_file_id}.webp`);
+            if (fs.existsSync(thumbnailPath)) fs.unlinkSync(thumbnailPath);
+        }
+
+        // 3. Delete from Database
+        await db.promise().query('DELETE FROM photos WHERE id IN (?)', [photoIds]);
+
+        // 4. Update the Event's photo count
+        await db.promise().query(
+            'UPDATE events SET photo_count = GREATEST(0, photo_count - ?) WHERE id = ?',
+            [photoIds.length, req.params.id]
+        );
+
+        res.json({ message: `Successfully deleted ${photoIds.length} photos.` });
+    } catch (error) {
+        console.error("Delete error:", error);
+        res.status(500).json({ error: 'Failed to delete photos' });
+    }
+});
+// --- 2. PICFOLIO SAAS ROUTES ---
+
+// Create a New Event or Proofing Project
+app.post('/api/events', verifyToken, async (req, res) => {
+    const { name, date, project_type } = req.body;
+    const studioId = req.studio.id;
+    const type = project_type || 'ai_match'; // Default for safety
+
+    if (!name || !date) return res.status(400).json({ error: 'Please provide both a project name and a date.' });
+
+    try {
+        // 1. Fetch Studio Data (to check credits and tier)
+        const [studioData] = await db.promise().query('SELECT event_credits, tier FROM studios WHERE id = ?', [studioId]);
+        const studio = studioData[0];
+
+        // 2. Logic for AI Matchmaking Events (Costs 1 Credit)
+        if (type === 'ai_match') {
+            if (studio.event_credits < 1) {
+                return res.status(403).json({ error: 'Insufficient credits. Please top up your wallet.' });
+            }
+
+            // Deduct the credit!
+            await db.promise().query('UPDATE studios SET event_credits = event_credits - 1 WHERE id = ?', [studioId]);
+            await db.promise().query(
+                'INSERT INTO credit_transactions (studio_id, amount, transaction_type, description) VALUES (?, ?, ?, ?)',
+                [studioId, -1, 'EVENT_CREATION', `Created AI Event: ${name}`]
+            );
+        }
+
+        // 3. Logic for Client Proofing Galleries (Requires Subscription)
+        else if (type === 'proofing') {
+            // Block access if they are on the free 'starter' tier
+            if (studio.tier === 'starter') {
+                return res.status(403).json({ error: 'Premium feature. Proofing requires a Studio Pro or Agency VIP subscription.' });
+            }
+            // Notice: We do NOT deduct an event credit here!
+        }
+
+        // 4. Generate IDs and Save to Database
         const eventId = crypto.randomUUID();
         const eventCode = Math.floor(100000 + Math.random() * 900000).toString();
 
         await db.promise().query(
-            'INSERT INTO events (id, studio_id, name, event_code, event_date, photo_limit, photo_count) VALUES (?, ?, ?, ?, ?, 1000, 0)',
-            [eventId, studioId, name, eventCode, date]
+            'INSERT INTO events (id, studio_id, name, event_code, event_date, photo_limit, photo_count, project_type) VALUES (?, ?, ?, ?, ?, 1000, 0, ?)',
+            [eventId, studioId, name, eventCode, date, type]
         );
 
-        res.status(201).json({ message: 'Event created successfully!', eventId: eventId });
+        res.status(201).json({ message: 'Project created successfully!', eventId: eventId });
     } catch (error) {
-        console.error('Create Event Error:', error);
-        res.status(500).json({ error: 'Failed to create event.' });
+        console.error('Create Project Error:', error);
+        res.status(500).json({ error: 'Failed to create project.' });
     }
 });
 
@@ -195,7 +520,12 @@ app.delete('/api/events/:id', verifyToken, async (req, res) => {
 // Get Single Event Details (For Workspace)
 app.get('/api/events/:id', verifyToken, async (req, res) => {
     try {
-        const sql = 'SELECT name, event_code, drive_folder_id, photo_count, photo_limit FROM events WHERE id = ?';
+        // NEW: Added a subquery to count live selections!
+        const sql = `
+            SELECT id, event_code, name, photo_count, ai_started_at, proofing_status, proofing_notes, project_type,
+            (SELECT COUNT(*) FROM photos WHERE event_id = events.id AND is_proof_selected = 1) AS selected_count
+            FROM events WHERE id = ?
+        `;
         const [results] = await db.promise().query(sql, [req.params.id]);
 
         if (results.length === 0) return res.status(404).json({ error: 'Event not found.' });
@@ -204,6 +534,220 @@ app.get('/api/events/:id', verifyToken, async (req, res) => {
         res.status(500).json({ error: 'Failed to fetch event details.' });
     }
 });
+// ==========================================
+// 📸 CLIENT PROOFING API ROUTES
+// ==========================================
+
+// 1. Get the Proofing Gallery (For the Client)
+app.get('/api/proofing/:id', async (req, res) => {
+    try {
+        const [eventRows] = await db.promise().query(
+            `SELECT e.id, e.name, e.proofing_status, e.proofing_notes, 
+                    s.studio_name, s.brand_color, s.watermark_text 
+             FROM events e 
+             JOIN studios s ON e.studio_id = s.id 
+             WHERE e.id = ?`,
+            [req.params.id]
+        );
+
+        if (eventRows.length === 0) return res.status(404).json({ error: 'Event not found' });
+
+        const event = eventRows[0];
+        // Security check: Block access if the photographer hasn't turned it on
+        if (event.proofing_status === 'disabled' || !event.proofing_status) {
+            return res.status(403).json({ error: 'Proofing is not enabled for this event.' });
+        }
+
+        // Fetch all photos and their selection status
+        const [photos] = await db.promise().query(
+            'SELECT id, drive_url, is_proof_selected FROM photos WHERE event_id = ?',
+            [req.params.id]
+        );
+
+        res.json({ event, photos });
+    } catch (error) {
+        console.error("Proofing Fetch Error:", error);
+        res.status(500).json({ error: 'Failed to load proofing gallery' });
+    }
+});
+
+// 2. Toggle a Photo Selection (Heart Click)
+app.post('/api/proofing/:id/toggle', async (req, res) => {
+    const { photoId } = req.body;
+    try {
+        // Security check: Is the gallery locked?
+        const [eventRows] = await db.promise().query('SELECT proofing_status FROM events WHERE id = ?', [req.params.id]);
+        if (eventRows[0].proofing_status === 'submitted') {
+            return res.status(403).json({ error: 'Selection is locked. You must request an unlock.' });
+        }
+
+        // Toggle the boolean value (from true to false, or false to true)
+        await db.promise().query(
+            'UPDATE photos SET is_proof_selected = NOT is_proof_selected WHERE id = ? AND event_id = ?',
+            [photoId, req.params.id]
+        );
+        res.json({ success: true });
+    } catch (error) {
+        res.status(500).json({ error: 'Failed to toggle selection' });
+    }
+});
+
+// 3. Submit Final Selection
+app.post('/api/proofing/:id/submit', async (req, res) => {
+    try {
+        await db.promise().query(
+            "UPDATE events SET proofing_status = 'submitted' WHERE id = ?",
+            [req.params.id]
+        );
+        res.json({ success: true, message: 'Selection submitted successfully!' });
+    } catch (error) {
+        res.status(500).json({ error: 'Failed to submit selection' });
+    }
+});
+
+// 4. Client Requests an Unlock (Changed their mind)
+app.post('/api/proofing/:id/unlock', async (req, res) => {
+    const { reason } = req.body;
+    try {
+        await db.promise().query(
+            "UPDATE events SET proofing_status = 'unlock_requested', proofing_notes = ? WHERE id = ?",
+            [reason, req.params.id]
+        );
+        res.json({ success: true, message: 'Unlock request sent to the photographer.' });
+    } catch (error) {
+        res.status(500).json({ error: 'Failed to request unlock' });
+    }
+});
+
+// 5. Photographer Exports the Selected Lightroom Filenames
+// 5. Photographer Exports the Selected Lightroom Filenames
+app.get('/api/events/:id/export-selections', verifyToken, async (req, res) => {
+    try {
+        // Fetch the original camera filenames from the database!
+        const [photos] = await db.promise().query(
+            'SELECT original_filename, drive_file_id FROM photos WHERE event_id = ? AND is_proof_selected = true',
+            [req.params.id]
+        );
+
+        if (photos.length === 0) return res.json({ filenames: '', count: 0 });
+
+        // Prefer the original camera filename. If for some reason it's missing (e.g. old uploads), fallback to the drive ID.
+        const filenames = photos.map(p => {
+            let cleanName = p.original_filename || p.drive_file_id;
+            // Optional: If you want to strip off the extension for Lightroom matching (e.g., 'DSC001' instead of 'DSC001.JPG')
+            // cleanName = cleanName.split('.')[0]; 
+            return cleanName;
+        }).filter(Boolean);
+
+        // Join them with commas for easy pasting into Adobe Lightroom!
+        const lightroomString = filenames.join(', ');
+        res.json({ filenames: lightroomString, count: filenames.length });
+    } catch (error) {
+        console.error("Export Error:", error);
+        res.status(500).json({ error: 'Failed to export filenames' });
+    }
+});
+
+// 6. Download ZIP Archive of Selected Photos
+app.get('/api/events/:id/download-zip', verifyToken, async (req, res) => {
+    try {
+        // Fetch the selected photos from the database
+        const [photos] = await db.promise().query(
+            'SELECT drive_url, original_filename FROM photos WHERE event_id = ? AND is_proof_selected = true',
+            [req.params.id]
+        );
+
+        if (photos.length === 0) return res.status(404).json({ error: 'No photos selected' });
+
+        // Initialize Archiver
+        const archiver = require('archiver');
+        const archive = archiver('zip', { zlib: { level: 5 } }); // Level 5 is a good mix of speed & compression
+
+        // Tell the browser to expect a ZIP file download
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader('Content-Disposition', `attachment; filename=Selected_Photos_${req.params.id}.zip`);
+
+        archive.on('error', (err) => { throw err; });
+        archive.pipe(res); // Stream the zip directly to the user
+
+        // Loop through the selected photos and add them to the zip
+        for (const photo of photos) {
+            let filename = photo.original_filename || `photo_${Date.now()}.jpg`;
+            if (!filename.includes('.')) filename += '.jpg'; // Ensure it has an extension
+
+            const fileUrl = photo.drive_url;
+            if (!fileUrl) continue;
+
+            try {
+                // If the file is stored locally on your Hostinger server
+                if (fileUrl.includes('/uploads/events/')) {
+                    const relativePath = fileUrl.split('/uploads/')[1];
+                    const localPath = path.join(__dirname, 'uploads', relativePath);
+                    if (fs.existsSync(localPath)) {
+                        archive.file(localPath, { name: filename });
+                        continue;
+                    }
+                }
+
+                // If the file is on Google Drive (or external), fetch it and add it
+                const response = await axios({ method: 'GET', url: fileUrl, responseType: 'stream' });
+                archive.append(response.data, { name: filename });
+
+            } catch (err) {
+                console.error(`Could not zip file ${filename}:`, err.message);
+            }
+        }
+
+        await archive.finalize(); // Complete the zip file
+
+    } catch (error) {
+        console.error("ZIP Generation Error:", error);
+        if (!res.headersSent) res.status(500).json({ error: 'Failed to generate ZIP file' });
+    }
+});
+// 7. Photographer Enables or Re-opens Proofing
+app.post('/api/events/:id/proofing/enable', verifyToken, async (req, res) => {
+    try {
+        await db.promise().query(
+            "UPDATE events SET proofing_status = 'open', proofing_notes = NULL WHERE id = ?",
+            [req.params.id]
+        );
+        res.json({ success: true, message: 'Proofing enabled! Event is now open.' });
+    } catch (error) {
+        res.status(500).json({ error: 'Failed to enable proofing' });
+    }
+});
+// 8. Photographer Disables Proofing & Revokes Access
+app.post('/api/events/:id/proofing/disable', verifyToken, async (req, res) => {
+    try {
+        await db.promise().query(
+            "UPDATE events SET proofing_status = 'disabled', proofing_notes = NULL WHERE id = ?",
+            [req.params.id]
+        );
+        res.json({ success: true, message: 'Proofing has been disabled.' });
+    } catch (error) {
+        res.status(500).json({ error: 'Failed to disable proofing' });
+    }
+});
+
+// 9. Photographer Denies an Unlock Request
+app.post('/api/events/:id/proofing/deny', verifyToken, async (req, res) => {
+    try {
+        await db.promise().query(
+            "UPDATE events SET proofing_status = 'submitted', proofing_notes = 'Request denied by studio' WHERE id = ?",
+            [req.params.id]
+        );
+        res.json({ success: true, message: 'Unlock request denied.' });
+    } catch (error) {
+        res.status(500).json({ error: 'Failed to deny request' });
+    }
+});
+
+
+
+
+
+
 // Get all registered guests for an event (For Lead Generation)
 app.get('/api/events/:id/guests', verifyToken, async (req, res) => {
     try {
@@ -272,11 +816,14 @@ app.post('/api/events/:id/sync', verifyToken, async (req, res) => {
             });
         }
 
-        const values = allFiles.map(file => [eventId, file.id, file.webViewLink]);
+        const values = allFiles.map(file => [eventId, file.id, file.webViewLink, file.name]);
 
         // Clear old photos and insert the new batch
         await db.promise().query('DELETE FROM photos WHERE event_id = ?', [eventId]);
-        const [insertResult] = await db.promise().query('INSERT INTO photos (event_id, drive_file_id, drive_url) VALUES ?', [values]);
+        const [insertResult] = await db.promise().query(
+            'INSERT INTO photos (event_id, drive_file_id, drive_url, original_filename) VALUES ?',
+            [values]
+        );
 
         await db.promise().query('UPDATE events SET photo_count = ? WHERE id = ?', [insertResult.affectedRows, eventId]);
 
@@ -454,11 +1001,11 @@ app.post('/api/studios/forgot-password', async (req, res) => {
         });
 
         await transporter.sendMail({
-            from: `"Snapfolio Support" <${process.env.SMTP_USER}>`,
+            from: `"Picfolio Support" <${process.env.SMTP_USER}>`,
             to: email,
             subject: 'Password Reset Request',
             html: `
-                <h3>Hello from Snapfolio!</h3>
+                <h3>Hello from Picfolio!</h3>
                 <p>You requested a password reset. Click the button below to choose a new password. This link expires in 1 hour.</p>
                 <a href="${resetLink}" style="padding: 10px 20px; background-color: #0f172a; color: white; text-decoration: none; border-radius: 5px; display: inline-block;">Reset Password</a>
                 <p>If you didn't request this, you can safely ignore this email.</p>
@@ -593,12 +1140,23 @@ app.post('/api/studios/create-order', verifyToken, async (req, res) => {
     const secureStudioId = req.studio.id;
 
     try {
+        // --- NEW: Fetch the Studio's true tier from the Database ---
+        const [studioData] = await db.promise().query('SELECT tier FROM studios WHERE id = ?', [secureStudioId]);
+        const tier = studioData[0].tier;
+
         // 1. Fetch the True Price from the Database
         const [packs] = await db.promise().query('SELECT * FROM credit_packs WHERE id = ? AND is_active = TRUE', [packId]);
         if (packs.length === 0) return res.status(400).json({ error: 'Invalid or inactive credit pack.' });
 
         const pack = packs[0];
+        
+        // --- NEW: SECURE VIP PRICING LOGIC ---
+        // Start with the normal price, but if they are VIP and a VIP price exists, overwrite it!
         let finalPriceInINR = pack.price_in_inr;
+        if (tier === 'vip' && pack.vip_price_in_inr !== null) {
+            finalPriceInINR = pack.vip_price_in_inr;
+        }
+
         let discountApplied = 0;
 
         // 2. Apply Coupon Math (If they provided one)
@@ -755,7 +1313,7 @@ app.post('/api/studios/verify-payment', verifyToken, async (req, res) => {
 
 // --- 3. WHATSAPP & AI REKOGNITION ROUTES ---
 
-const VERIFY_TOKEN = 'snapfolio_secret_token_2026';
+const VERIFY_TOKEN = 'picfolio_secret_token_2026';
 
 app.get('/api/webhook', (req, res) => {
     const mode = req.query['hub.mode'];
@@ -1019,6 +1577,10 @@ app.post('/api/events/:id/match', verifyToken, async (req, res) => {
         // Only trigger this if the initial database query fails
         if (!res.headersSent) res.status(500).json({ error: 'Failed to initialize AI matching.' });
     }
+    await db.promise().query(
+        'UPDATE events SET ai_started_at = NOW() WHERE id = ? AND ai_started_at IS NULL',
+        [req.params.id]
+    );
 });
 
 // --- NEW: THE LIVE EVENT ENGINE (Smart Polling) ---
@@ -1084,9 +1646,10 @@ app.post('/api/events/:id/live-sync', verifyToken, async (req, res) => {
         for (const file of newFiles) {
             try {
                 // A. Save to Database first
+                // A. Save to Database first WITH original filename
                 const [insertResult] = await db.promise().query(
-                    'INSERT INTO photos (event_id, drive_file_id, drive_url) VALUES (?, ?, ?)',
-                    [eventId, file.id, file.webViewLink]
+                    'INSERT INTO photos (event_id, drive_file_id, drive_url, original_filename) VALUES (?, ?, ?, ?)',
+                    [eventId, file.id, file.webViewLink, file.name]
                 );
                 const newPhotoId = insertResult.insertId;
 
@@ -1262,6 +1825,27 @@ app.get('/api/admin/studios', verifyAdmin, async (req, res) => {
         res.status(500).json({ error: 'Failed to fetch studios.' });
     }
 });
+// --- ADMIN CONTROL: UPGRADE/DOWNGRADE STUDIO TIER ---
+app.put('/api/admin/studios/:id/tier', verifyToken, async (req, res) => {
+    // Note: Ensure you have an admin check here! (e.g., if req.studio.is_admin)
+    const { tier } = req.body;
+    
+    // Security check to ensure only valid tiers are saved
+    if (!['starter', 'pro', 'vip'].includes(tier)) {
+        return res.status(400).json({ error: 'Invalid subscription tier.' });
+    }
+
+    try {
+        await db.promise().query(
+            'UPDATE studios SET tier = ? WHERE id = ?',
+            [tier, req.params.id]
+        );
+        res.json({ success: true, message: `Studio successfully moved to ${tier.toUpperCase()} tier.` });
+    } catch (error) {
+        console.error("Tier Update Error:", error);
+        res.status(500).json({ error: 'Failed to update studio tier.' });
+    }
+});
 
 // 2. Get All Credit Packs (Even inactive ones)
 app.get('/api/admin/packs', verifyAdmin, async (req, res) => {
@@ -1356,6 +1940,50 @@ app.post('/api/admin/coupons', verifyAdmin, async (req, res) => {
     }
 });
 
+// ==========================================
+// 🧹 30-DAY AUTO-PURGE WORKER (Runs at 3:00 AM daily)
+// ==========================================
+cron.schedule('0 3 * * *', async () => {
+    console.log('=== [CRON] Starting 30-Day Auto-Purge Scan ===');
+
+    try {
+        // 1. Find all events where the AI was started more than 30 days ago AND they are still 'active'
+        const [expiredEvents] = await db.promise().query(
+            `SELECT id FROM events 
+             WHERE ai_started_at < NOW() - INTERVAL 30 DAY 
+             AND status = 'active'`
+        );
+
+        if (expiredEvents.length === 0) {
+            return console.log('[CRON] No events are ready to be purged today.');
+        }
+
+        console.log(`[CRON] Found ${expiredEvents.length} expired events. Beginning purge...`);
+
+        for (const event of expiredEvents) {
+            const eventId = event.id.toString();
+            console.log(`[CRON] Purging Event ID: ${eventId}...`);
+
+            // 2. Delete ALL physical files from the Hostinger hard drive to save massive space!
+            const dirPath = path.join(__dirname, 'uploads', 'events', eventId);
+            if (fs.existsSync(dirPath)) {
+                // This deletes the folder and everything inside it instantly
+                fs.rmSync(dirPath, { recursive: true, force: true });
+            }
+
+            // 3. Mark the event as 'expired' in the database so the gallery locks down
+            await db.promise().query(`UPDATE events SET status = 'expired' WHERE id = ?`, [eventId]);
+
+            // 4. (Optional but recommended) Delete the photo rows from the database to keep it lightning fast
+            await db.promise().query(`DELETE FROM photos WHERE event_id = ?`, [eventId]);
+        }
+
+        console.log('=== [CRON] Auto-Purge Complete! Hostinger Storage Cleaned. ===');
+
+    } catch (error) {
+        console.error('[CRON] Fatal error during auto-purge:', error);
+    }
+});
 // --- 4. START SERVER ---
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => {

@@ -8,8 +8,6 @@ const ClientGallery = () => {
     const [galleryData, setGalleryData] = useState(null);
     const [isLoading, setIsLoading] = useState(true);
     const [error, setError] = useState(null);
-    
-    // NEW: State for the Fullscreen Lightbox
     const [selectedImage, setSelectedImage] = useState(null);
 
     useEffect(() => {
@@ -19,7 +17,6 @@ const ClientGallery = () => {
                 const data = await response.json();
                 
                 if (!response.ok) throw new Error(data.error || 'Failed to load gallery');
-                
                 setGalleryData(data);
             } catch (err) {
                 setError(err.message);
@@ -27,11 +24,9 @@ const ClientGallery = () => {
                 setIsLoading(false);
             }
         };
-
         fetchGallery();
     }, [eventId]);
 
-    // Handle closing the lightbox with the Escape key
     useEffect(() => {
         const handleKeyDown = (e) => {
             if (e.key === 'Escape') setSelectedImage(null);
@@ -39,6 +34,30 @@ const ClientGallery = () => {
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
     }, []);
+
+    // --- UNIVERSAL IMAGE RESOLVER ---
+    const getGridImage = (photo) => {
+        if (photo.web_url) return photo.web_url; // 1. Priority: Local WebP Thumbnail
+        
+        const rawUrl = photo.drive_url || photo.url; // Fallback
+        if (!rawUrl) return '';
+        if (rawUrl.includes('/uploads/')) return rawUrl; // 2. Local High-Res Original
+        
+        // 3. Old Google Drive Fallback
+        const match = rawUrl.match(/\/d\/([a-zA-Z0-9_-]+)/) || rawUrl.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+        const fileId = match ? match[1] : null;
+        return fileId ? `https://drive.google.com/uc?export=view&id=${fileId}` : rawUrl;
+    };
+
+    const getHighResImage = (photo) => {
+        const rawUrl = photo.drive_url || photo.url;
+        if (!rawUrl) return '';
+        if (rawUrl.includes('/uploads/')) return rawUrl;
+        
+        const match = rawUrl.match(/\/d\/([a-zA-Z0-9_-]+)/) || rawUrl.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+        const fileId = match ? match[1] : null;
+        return fileId ? `https://drive.google.com/uc?export=view&id=${fileId}` : rawUrl;
+    };
 
     if (isLoading) {
         return (
@@ -60,19 +79,8 @@ const ClientGallery = () => {
         );
     }
 
-   // --- BULLETPROOF Google Drive Link Translator ---
-    const getDirectImageUrl = (driveUrl) => {
-        if (!driveUrl) return '';
-        const match = driveUrl.match(/\/d\/([a-zA-Z0-9_-]+)/) || driveUrl.match(/[?&]id=([a-zA-Z0-9_-]+)/);
-        const fileId = match ? match[1] : null;
-        
-        // The legacy 'uc' endpoint is the most reliable for public embeds
-        return fileId ? `https://drive.google.com/uc?export=view&id=${fileId}` : driveUrl;
-    };
-
     return (
         <div className="bg-light min-vh-100 pb-5 font-sans">
-            {/* --- PREMIUM HERO HEADER --- */}
             <div 
                 className="text-white py-5 px-3 text-center mb-5 position-relative"
                 style={{ 
@@ -105,7 +113,6 @@ const ClientGallery = () => {
                 </div>
 
                 {galleryData.photos.length === 0 ? (
-                    // PREMIUM EMPTY STATE
                     <Card className="border-0 shadow-sm rounded-4 text-center py-5 bg-white">
                         <Card.Body className="py-5">
                             <h5 className="text-dark fw-bold mb-2">No photos uploaded yet</h5>
@@ -115,48 +122,27 @@ const ClientGallery = () => {
                         </Card.Body>
                     </Card>
                 ) : (
-                    // TRUE MASONRY GRID
                     <div className="masonry-grid">
-                        {galleryData.photos.map((photo) => {
-                            // Convert the URL right here before rendering
-                            const directUrl = getDirectImageUrl(photo.url);
-                            
-                           return (
-                                <div 
-                                    key={photo.id} 
-                                    className="masonry-item shadow-sm"
-                                    onClick={(e) => {
-                                        // THE TRICK: Grab the exact working URL directly from the image on the screen!
-                                        const imgElement = e.currentTarget.querySelector('img');
-                                        if (imgElement) setSelectedImage(imgElement.src);
-                                    }}
-                                >
-                                    <img 
-                                        src={directUrl}
-                                        alt="Event capture" 
-                                        loading="lazy"
-                                        onError={(e) => {
-                                            const match = photo.url.match(/\/d\/([a-zA-Z0-9_-]+)/) || photo.url.match(/[?&]id=([a-zA-Z0-9_-]+)/);
-                                            const fallbackId = match ? match[1] : null;
-                                            
-                                            // Fallback to lh3 content network if the uc endpoint is rate-limited
-                                            if (fallbackId && !e.target.src.includes('lh3.googleusercontent')) {
-                                                e.target.src = `https://lh3.googleusercontent.com/d/${fallbackId}=w1000`;
-                                            }
-                                        }}
-                                    />
-                                    {/* Soft dark overlay on hover */}
-                                    <div className="overlay d-flex justify-content-center align-items-center">
-                                        <span className="text-white fw-bold tracking-wider" style={{ fontSize: '0.8rem', letterSpacing: '2px' }}>VIEW FULL</span>
-                                    </div>
+                        {galleryData.photos.map((photo) => (
+                            <div 
+                                key={photo.id} 
+                                className="masonry-item shadow-sm"
+                                onClick={() => setSelectedImage(getHighResImage(photo))}
+                            >
+                                <img 
+                                    src={getGridImage(photo)} 
+                                    alt="Event capture" 
+                                    loading="lazy"
+                                />
+                                <div className="overlay d-flex justify-content-center align-items-center">
+                                    <span className="text-white fw-bold tracking-wider" style={{ fontSize: '0.8rem', letterSpacing: '2px' }}>VIEW FULL</span>
                                 </div>
-                            );
-                        })}
+                            </div>
+                        ))}
                     </div>
                 )}
             </Container>
 
-            {/* --- FULLSCREEN LIGHTBOX MODAL --- */}
             {selectedImage && (
                 <div 
                     className="position-fixed top-0 start-0 w-100 h-100 d-flex justify-content-center align-items-center lightbox-overlay"
@@ -174,78 +160,24 @@ const ClientGallery = () => {
                         alt="Enlarged view" 
                         className="lightbox-image shadow-lg rounded-3" 
                         onClick={(e) => e.stopPropagation()}
-                        onError={(e) => {
-                            // Extract the ID from whichever URL was passed in
-                            const match = selectedImage.match(/\/d\/([a-zA-Z0-9_-]+)/) || selectedImage.match(/[?&]id=([a-zA-Z0-9_-]+)/);
-                            const fallbackId = match ? match[1] : null;
-                            
-                            // FIX: Removed the invalid "=w1000" from the end of the profile URL!
-                            if (fallbackId && !e.target.src.includes('googleusercontent.com/profile')) {
-                                e.target.src = `https://googleusercontent.com/profile/picture/0${fallbackId}`;
-                            }
-                        }}
                     />
                 </div>
             )}
 
-            {/* --- CSS FOR MASONRY & LIGHTBOX --- */}
             <style dangerouslySetInnerHTML={{__html: `
-                /* CSS Columns for True Masonry */
-                .masonry-grid {
-                    column-count: 1;
-                    column-gap: 1.5rem;
-                }
+                .masonry-grid { column-count: 1; column-gap: 1.5rem; }
                 @media (min-width: 576px) { .masonry-grid { column-count: 2; } }
                 @media (min-width: 768px) { .masonry-grid { column-count: 3; } }
                 @media (min-width: 992px) { .masonry-grid { column-count: 4; } }
 
-                .masonry-item {
-                    break-inside: avoid;
-                    margin-bottom: 1.5rem;
-                    cursor: pointer;
-                    overflow: hidden;
-                    border-radius: 12px;
-                    position: relative;
-                    background-color: #f8f9fa; /* Placeholder color before image loads */
-                }
+                .masonry-item { break-inside: avoid; margin-bottom: 1.5rem; cursor: pointer; overflow: hidden; border-radius: 12px; position: relative; background-color: #f8f9fa; }
+                .masonry-item img { width: 100%; display: block; transition: transform 0.5s cubic-bezier(0.25, 0.46, 0.45, 0.94); }
+                .masonry-item:hover img { transform: scale(1.04); }
+                .masonry-item .overlay { position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.3); opacity: 0; transition: opacity 0.3s ease; }
+                .masonry-item:hover .overlay { opacity: 1; }
 
-                .masonry-item img {
-                    width: 100%;
-                    display: block;
-                    transition: transform 0.5s cubic-bezier(0.25, 0.46, 0.45, 0.94);
-                }
-
-                .masonry-item:hover img {
-                    transform: scale(1.04);
-                }
-
-                .masonry-item .overlay {
-                    position: absolute;
-                    top: 0; left: 0; right: 0; bottom: 0;
-                    background: rgba(0,0,0,0.3);
-                    opacity: 0;
-                    transition: opacity 0.3s ease;
-                }
-
-                .masonry-item:hover .overlay {
-                    opacity: 1;
-                }
-
-                /* Lightbox Styling */
-                .lightbox-overlay {
-                    background: rgba(15, 23, 42, 0.95);
-                    backdrop-filter: blur(8px);
-                    z-index: 1050;
-                    animation: fadeIn 0.2s ease-out;
-                }
-
-                .lightbox-image {
-                    max-width: 90vw;
-                    max-height: 90vh;
-                    object-fit: contain;
-                    animation: scaleUp 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275);
-                }
-
+                .lightbox-overlay { background: rgba(15, 23, 42, 0.95); backdrop-filter: blur(8px); z-index: 1050; animation: fadeIn 0.2s ease-out; }
+                .lightbox-image { max-width: 90vw; max-height: 90vh; object-fit: contain; animation: scaleUp 0.3s cubic-bezier(0.175, 0.885, 0.32, 1.275); }
                 @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
                 @keyframes scaleUp { from { transform: scale(0.9); opacity: 0; } to { transform: scale(1); opacity: 1; } }
             `}} />

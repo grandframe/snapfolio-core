@@ -13,6 +13,7 @@ import StudioSettings from './pages/StudioSettings';
 import MyLeads from './pages/MyLeads';
 import ResetPassword from './pages/ResetPassword';
 import AdminDashboard from './pages/AdminDashboard';
+import ClientProofing from './pages/ClientProofing';
 
 // A smart layout wrapper so we can use `useLocation` safely inside the Router
 const AppLayout = ({ studio, setStudio, children }) => {
@@ -35,7 +36,7 @@ const AppLayout = ({ studio, setStudio, children }) => {
 
 function App() {
   const [studio, setStudio] = useState(() => {
-    const saved = localStorage.getItem('snapfolio_studio');
+    const saved = localStorage.getItem('picfolio_studio');
     return saved ? JSON.parse(saved) : null;
   });
 
@@ -49,6 +50,7 @@ function App() {
           <Route path="/auth" element={!studio ? <Auth setStudio={setStudio} /> : <Navigate to="/" />} />
           <Route path="/reset-password/:token" element={<ResetPassword />} />
           <Route path="/gallery/:eventId/:phone" element={<GuestGallery />} />
+          <Route path="/proof/:id" element={<ClientProofing />} />
           <Route path="/collection/:eventId" element={<ClientGallery />} />
 
           {/* --- PROTECTED ROUTES (The New Gatekeeper) --- */}
