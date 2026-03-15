@@ -221,23 +221,6 @@ const getEventDirectorySize = async (dirPath) => {
     return size;
 };
 
-// --- SECURITY MIDDLEWARE ---
-const enforceStorageLimit = async (req, res, next) => {
-    const eventId = req.params.id;
-    const EVENT_STORAGE_LIMIT = 30 * 1024 * 1024 * 1024; // 30 GB in bytes
-    const dirPath = path.join(__dirname, 'uploads', 'events', eventId);
-
-    const currentSize = await getEventDirectorySize(dirPath);
-    const incomingSize = parseInt(req.headers['content-length'] || 0);
-
-    if (currentSize + incomingSize > EVENT_STORAGE_LIMIT) {
-        return res.status(403).json({
-            error: '30GB Storage Limit Reached! Please delete some photos to free up space.'
-        });
-    }
-    next();
-};
-
 // --- UPLOAD TIME LOCK MIDDLEWARE ---
 const enforceTimeLock = async (req, res, next) => {
     try {
@@ -261,7 +244,7 @@ const enforceTimeLock = async (req, res, next) => {
     }
 };
 // --- THE UPLOAD ENDPOINT (ASYNCHRONOUS BACKGROUND PROCESSING) ---
-app.post('/api/events/:id/upload', verifyToken, enforceTimeLock, enforceStorageLimit, upload.array('photos', 500), async (req, res) => {
+app.post('/api/events/:id/upload', verifyToken, enforceTimeLock, upload.array('photos', 500), async (req, res) => {
     // --- ADD THIS BLOCK AT THE START OF YOUR UPLOAD ROUTE ---
     // Verify Storage Limits before uploading
     const [eventCheck] = await db.promise().query(
@@ -650,6 +633,8 @@ app.get('/api/events/:id/export-selections', verifyToken, async (req, res) => {
 
 // 6. Download ZIP Archive of Selected Photos
 app.get('/api/events/:id/download-zip', verifyToken, async (req, res) => {
+    const archiver = require('archiver');
+    const archive = archiver('zip', { zlib: { level: 5 } }); // Level 5 is a good mix of speed & compression
     try {
         // Fetch the selected photos from the database
         const [photos] = await db.promise().query(
@@ -660,8 +645,7 @@ app.get('/api/events/:id/download-zip', verifyToken, async (req, res) => {
         if (photos.length === 0) return res.status(404).json({ error: 'No photos selected' });
 
         // Initialize Archiver
-        const archiver = require('archiver');
-        const archive = archiver('zip', { zlib: { level: 5 } }); // Level 5 is a good mix of speed & compression
+
 
         // Tell the browser to expect a ZIP file download
         res.setHeader('Content-Type', 'application/zip');
@@ -1069,7 +1053,7 @@ app.put('/api/studios/settings', verifyToken, async (req, res) => {
 app.get('/api/studios/:id/wallet', verifyToken, async (req, res) => {
     const secureStudioId = req.studio.id; // <-- Ignore req.params.id!
     try {
-        const [studioData] = await db.promise().query('SELECT event_credits FROM studios WHERE id = ?', [secureStudioId]);
+        const [studioData] = await db.promise().query('SELECT event_credits, tier FROM studios WHERE id = ?', [secureStudioId]);
         if (studioData.length === 0) return res.status(404).json({ error: 'Studio not found.' });
 
         const [transactions] = await db.promise().query(
@@ -1079,6 +1063,7 @@ app.get('/api/studios/:id/wallet', verifyToken, async (req, res) => {
 
         res.status(200).json({
             credits: studioData[0].event_credits,
+            tier: studioData[0].tier,
             transactions
         });
     } catch (err) {
@@ -1149,7 +1134,7 @@ app.post('/api/studios/create-order', verifyToken, async (req, res) => {
         if (packs.length === 0) return res.status(400).json({ error: 'Invalid or inactive credit pack.' });
 
         const pack = packs[0];
-        
+
         // --- NEW: SECURE VIP PRICING LOGIC ---
         // Start with the normal price, but if they are VIP and a VIP price exists, overwrite it!
         let finalPriceInINR = pack.price_in_inr;
@@ -1508,21 +1493,24 @@ app.post('/api/events/register-web', async (req, res) => {
 });
 
 // Run AI Matchmaker (BACKGROUND WORKER PATTERN)
+// Run AI Matchmaker (BACKGROUND WORKER PATTERN)
 app.post('/api/events/:id/match', verifyToken, async (req, res) => {
     const eventId = req.params.id;
 
     try {
-        db.query('SELECT id, drive_file_id FROM photos WHERE event_id = ? AND is_processed = FALSE', [eventId], async (err, photos) => {
-            if (err) return res.status(500).json({ error: 'Database error.' });
-            if (photos.length === 0) return res.status(404).json({ error: 'No photos found to process.' });
+        // Use promises instead of callbacks to prevent crashes!
+        const [photos] = await db.promise().query('SELECT id, drive_file_id FROM photos WHERE event_id = ? AND is_processed = FALSE', [eventId]);
+        
+        if (photos.length === 0) return res.status(404).json({ error: 'No photos found to process.' });
 
-            // 1. THE FIX: Immediately respond to React so the browser doesn't timeout!
-            res.status(202).json({
-                message: 'AI Processing started in the background!',
-                totalToProcess: photos.length
-            });
+        // 1. Immediately respond to React
+        res.status(202).json({
+            message: 'AI Processing started in the background!',
+            totalToProcess: photos.length
+        });
 
-            // 2. Start the heavy lifting in the background
+        // 2. Start heavy lifting (Fire and forget)
+        setImmediate(async () => {
             console.log(`🤖 BACKGROUND WORKER STARTED: Analyzing ${photos.length} photos for Event #${eventId}...`);
 
             for (const photo of photos) {
@@ -1550,8 +1538,6 @@ app.post('/api/events/:id/match', verifyToken, async (req, res) => {
                     if (awsResult.FaceMatches && awsResult.FaceMatches.length > 0) {
                         for (const match of awsResult.FaceMatches) {
                             const matchedFaceId = match.Face.FaceId;
-
-                            // PRO FIX: Use await so the database doesn't choke!
                             const [guestResult] = await db.promise().query('SELECT id FROM guests WHERE face_id = ?', [matchedFaceId]);
 
                             if (guestResult && guestResult.length > 0) {
@@ -1565,22 +1551,22 @@ app.post('/api/events/:id/match', verifyToken, async (req, res) => {
                     console.error(`⚠️ Skipped Photo #${photo.id} - ${photoErr.message}`);
                 }
 
-                // 3. EVENT LOOP YIELD: Force Node.js to take a 200ms break.
-                // This allows the server to answer WhatsApp messages and other HTTP requests
-                // so the CPU doesn't freeze!
+                // EVENT LOOP YIELD
                 await new Promise(resolve => setTimeout(resolve, 600));
             }
+            
+            // Mark event as started
+            await db.promise().query(
+                'UPDATE events SET ai_started_at = NOW() WHERE id = ? AND ai_started_at IS NULL',
+                [eventId]
+            );
 
             console.log(`✅ BACKGROUND WORKER FINISHED: Event #${eventId} analysis complete.`);
         });
+
     } catch (error) {
-        // Only trigger this if the initial database query fails
         if (!res.headersSent) res.status(500).json({ error: 'Failed to initialize AI matching.' });
     }
-    await db.promise().query(
-        'UPDATE events SET ai_started_at = NOW() WHERE id = ? AND ai_started_at IS NULL',
-        [req.params.id]
-    );
 });
 
 // --- NEW: THE LIVE EVENT ENGINE (Smart Polling) ---
@@ -1829,7 +1815,7 @@ app.get('/api/admin/studios', verifyAdmin, async (req, res) => {
 app.put('/api/admin/studios/:id/tier', verifyToken, async (req, res) => {
     // Note: Ensure you have an admin check here! (e.g., if req.studio.is_admin)
     const { tier } = req.body;
-    
+
     // Security check to ensure only valid tiers are saved
     if (!['starter', 'pro', 'vip'].includes(tier)) {
         return res.status(400).json({ error: 'Invalid subscription tier.' });
