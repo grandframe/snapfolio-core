@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { Container, Row, Col, Card, Form, Button, Breadcrumb, ProgressBar, Modal, Spinner, Badge } from 'react-bootstrap';
-import { FaArrowLeft, FaSync, FaUsers, FaCamera, FaTrash, FaCheckCircle, FaImage, FaLock } from 'react-icons/fa';
+import { FaArrowLeft, FaSync, FaUsers, FaCamera, FaTrash, FaCheckCircle, FaImage, FaLock, FaCrown } from 'react-icons/fa';
 import toast from 'react-hot-toast';
 import { QRCodeCanvas } from 'qrcode.react';
 
@@ -192,109 +192,111 @@ const EventWorkspace = () => {
         return () => clearInterval(timer);
     }, [aiStartedAt]);
 
-    const handleUpload = (e) => {
-        const files = e.target.files;
+    const handleUpload = async (e) => {
+        // Convert FileList to a standard Array
+        const files = Array.from(e.target.files);
         if (!files.length) return;
 
         setIsUploading(true);
         setUploadProgress(0);
-        setUploadStats({ speed: '0 MB/s', eta: 'Calculating...', percentage: 0 });
-
-        const formData = new FormData();
-        for (let i = 0; i < files.length; i++) {
-            formData.append('photos', files[i]);
-        }
+        setUploadStats({ speed: 'Calculating...', eta: '...', percentage: 0 });
 
         const token = localStorage.getItem('picfolio_token');
+        const totalFiles = files.length;
+        const totalSize = files.reduce((acc, file) => acc + file.size, 0);
+        
+        let totalLoadedBytes = 0;
         const startTime = Date.now();
-        let lastLoaded = 0;
+        let lastLoadedBytes = 0;
         let lastTime = startTime;
 
-        // Using XMLHttpRequest instead of fetch() to get real-time upload progress
-        const xhr = new XMLHttpRequest();
-        xhr.open('POST', `${import.meta.env.VITE_API_URL}/api/events/${id}/upload`);
-        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+        // --- THE FIX: Upload in batches of 5 to bypass Hostinger's 413 Firewall ---
+        const CHUNK_SIZE = 5; 
+        let hasError = false;
 
-        xhr.upload.onprogress = (event) => {
-            if (event.lengthComputable) {
-                const currentTime = Date.now();
-                const timeDiff = (currentTime - lastTime) / 1000; // Time in seconds
+        for (let i = 0; i < totalFiles; i += CHUNK_SIZE) {
+            const chunk = files.slice(i, i + CHUNK_SIZE);
+            const formData = new FormData();
+            chunk.forEach(file => formData.append('photos', file));
 
-                const percentComplete = Math.round((event.loaded / event.total) * 100);
+            try {
+                // Await the completion of each small batch before sending the next one
+                await new Promise((resolve, reject) => {
+                    const xhr = new XMLHttpRequest();
+                    xhr.open('POST', `${import.meta.env.VITE_API_URL}/api/events/${id}/upload`);
+                    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
 
-                // Force update if it hits 100%, OR if half a second has passed
-                if (percentComplete === 100 || timeDiff > 0.5) {
+                    let chunkLoaded = 0;
 
-                    if (percentComplete === 100) {
-                        // THE MAGIC: The file transfer is done, now we wait for the server
-                        setUploadStats({
-                            speed: 'Optimizing...',
-                            eta: 'Processing on server',
-                            percentage: 100
-                        });
-                        setUploadProgress(100);
-                    } else {
-                        // Normal Uploading Calculation
-                        const loadedDiff = event.loaded - lastLoaded;
-                        const speedBps = loadedDiff / timeDiff;
-                        const speedMbps = (speedBps / (1024 * 1024)).toFixed(2);
+                    xhr.upload.onprogress = (event) => {
+                        if (event.lengthComputable) {
+                            // Calculate incremental progress for this specific chunk
+                            const bytesDiff = event.loaded - chunkLoaded;
+                            chunkLoaded = event.loaded;
+                            totalLoadedBytes += bytesDiff;
 
-                        const remainingBytes = event.total - event.loaded;
-                        const etaSeconds = speedBps > 0 ? Math.round(remainingBytes / speedBps) : 0;
+                            const currentTime = Date.now();
+                            const timeDiff = (currentTime - lastTime) / 1000;
 
-                        let etaText = 'Almost done...';
-                        if (etaSeconds > 60) {
-                            etaText = `${Math.floor(etaSeconds / 60)}m ${etaSeconds % 60}s remaining`;
-                        } else if (etaSeconds > 0) {
-                            etaText = `${etaSeconds}s remaining`;
+                            // Update UI every 0.5 seconds to prevent browser lagging
+                            if (timeDiff > 0.5 || totalLoadedBytes === totalSize) {
+                                const percentComplete = Math.round((totalLoadedBytes / totalSize) * 100);
+                                
+                                const speedBps = (totalLoadedBytes - lastLoadedBytes) / timeDiff;
+                                const speedMbps = (speedBps / (1024 * 1024)).toFixed(2);
+                                
+                                const remainingBytes = totalSize - totalLoadedBytes;
+                                const etaSeconds = speedBps > 0 ? Math.round(remainingBytes / speedBps) : 0;
+                                
+                                let etaText = 'Almost done...';
+                                if (etaSeconds > 60) {
+                                    etaText = `${Math.floor(etaSeconds / 60)}m ${etaSeconds % 60}s remaining`;
+                                } else if (etaSeconds > 0) {
+                                    etaText = `${etaSeconds}s remaining`;
+                                }
+
+                                if (percentComplete === 100) {
+                                    setUploadStats({ speed: 'Optimizing...', eta: 'Processing on server', percentage: 100 });
+                                } else {
+                                    setUploadStats({ speed: `${speedMbps} MB/s`, eta: etaText, percentage: percentComplete });
+                                }
+                                
+                                setUploadProgress(percentComplete);
+                                lastLoadedBytes = totalLoadedBytes;
+                                lastTime = currentTime;
+                            }
                         }
+                    };
 
-                        setUploadStats({
-                            speed: `${speedMbps} MB/s`,
-                            eta: etaText,
-                            percentage: percentComplete
-                        });
-                        setUploadProgress(percentComplete);
-
-                        lastLoaded = event.loaded;
-                        lastTime = currentTime;
-                    }
-                }
+                    xhr.onload = () => {
+                        if (xhr.status >= 200 && xhr.status < 300) {
+                            resolve();
+                        } else {
+                            reject(new Error(xhr.responseText));
+                        }
+                    };
+                    
+                    xhr.onerror = () => reject(new Error('Network error during upload'));
+                    xhr.send(formData);
+                });
+            } catch (error) {
+                console.error("Chunk upload failed", error);
+                hasError = true;
+                toast.error(`Upload interrupted. Some photos may not have uploaded.`);
+                break; // Stop uploading further chunks if the network completely dies
             }
-        };
+        }
 
-        xhr.onload = () => {
-            if (xhr.status >= 200 && xhr.status < 300) {
-                const data = JSON.parse(xhr.responseText);
-                toast.success(data.message, { duration: 5000 }); // Show the success message longer
+        if (!hasError) {
+            toast.success(`Successfully transferred ${totalFiles} photos!`, { duration: 5000 });
+        }
 
-                // Fetch immediately to get any photos that processed instantly
-                fetchEventDetails();
-
-                // Secretly fetch again 5 seconds later so the gallery updates 
-                // as the background worker finishes its job!
-                setTimeout(() => {
-                    fetchEventDetails();
-                }, 5000);
-
-            } else {
-                let errMessage = "Upload failed.";
-                try { errMessage = JSON.parse(xhr.responseText).error; } catch (e) { }
-                toast.error(errMessage);
-            }
-            setIsUploading(false);
-            setUploadProgress(0);
-            e.target.value = null;
-        };
-
-        xhr.onerror = () => {
-            toast.error("Network error occurred during upload.");
-            setIsUploading(false);
-            setUploadProgress(0);
-            e.target.value = null;
-        };
-
-        xhr.send(formData);
+        setIsUploading(false);
+        setUploadProgress(0);
+        e.target.value = null; // Reset input so they can upload the exact same folder again if needed
+        
+        fetchEventDetails();
+        setTimeout(() => fetchEventDetails(), 5000); // Secret delay to let thumbnails finish processing
     };
 
     const handleRunMatchmaker = async () => {
@@ -467,7 +469,8 @@ const EventWorkspace = () => {
             setIsZipping(false);
         }
     };
-
+// If it's a proofing gallery and their limit is 0 Bytes, their subscription is dead!
+    const isSubscriptionLocked = projectType === 'proofing' && storageData.limitBytes === 0;
     return (
         <Container className="py-4 font-sans">
             {/* --- BREADCRUMBS --- */}
@@ -511,9 +514,19 @@ const EventWorkspace = () => {
                     {/* SLEEK UPLOAD ZONE (Remains exactly the same) */}
                     <Card className="border-0 shadow-sm rounded-4 bg-white overflow-hidden">
                         <Form.Group className="position-relative m-0 p-3">
-                            <input type="file" multiple accept="image/jpeg, image/png, image/webp" className="position-absolute top-0 start-0 w-100 h-100 opacity-0" style={{ cursor: isLocked ? 'not-allowed' : 'pointer', zIndex: 10 }} onChange={handleUpload} disabled={isUploading || isLocked} />
+                            <input type="file" multiple accept="image/jpeg, image/png, image/webp" className="position-absolute top-0 start-0 w-100 h-100 opacity-0" style={{ cursor: (isLocked || isSubscriptionLocked) ? 'not-allowed' : 'pointer', zIndex: 10 }} onChange={handleUpload} disabled={isUploading || isLocked || isSubscriptionLocked} />
                             
-                            {isLocked ? (
+                            {/* --- NEW: SUBSCRIPTION LOCKED STATE --- */}
+                            {isSubscriptionLocked ? (
+                                <div className="d-flex align-items-center gap-3 p-4 rounded-3 bg-danger bg-opacity-10 border border-danger border-opacity-50" style={{ borderStyle: 'dashed', borderWidth: '2px' }}>
+                                    <div className="bg-danger text-white p-3 rounded-circle shadow-sm"><FaLock size={24} /></div>
+                                    <div className="position-relative" style={{ zIndex: 20 }}>
+                                        <h6 className="fw-bold text-danger mb-1">Subscription Inactive</h6>
+                                        <p className="text-danger small mb-2 opacity-75">You need a Studio Pro or Agency VIP plan to upload to Client Galleries.</p>
+                                        <Button as={Link} to="/wallet" variant="danger" size="sm" className="rounded-pill fw-bold shadow-sm px-4">Upgrade Now</Button>
+                                    </div>
+                                </div>
+                            ) : isLocked ? (
                                 <div className="d-flex align-items-center gap-3 p-3 rounded-3 bg-light border" style={{ borderStyle: 'dashed' }}>
                                     <div className="bg-secondary bg-opacity-10 p-2 rounded-circle"><FaLock size={20} className="text-secondary" /></div>
                                     <div>
@@ -603,11 +616,24 @@ const EventWorkspace = () => {
                     </Card>
 
                     {/* CONDITIONAL ACTION CARD */}
+                    {/* CONDITIONAL ACTION CARD */}
                     {projectType === 'proofing' ? (
-                        /* --- PROOFING CARD --- */
                         <Card className="border-0 shadow-sm p-4 rounded-4 bg-white flex-grow-1">
                             <h6 className="fw-bold text-dark mb-3">Client Proofing</h6>
-                            {proofingStatus === 'disabled' ? (
+                            
+                            {/* --- NEW: SUBSCRIPTION LOCKED STATE --- */}
+                            {isSubscriptionLocked ? (
+                                <div className="text-center py-3 position-relative" style={{ zIndex: 20 }}>
+                                    <div className="d-inline-flex p-3 bg-light rounded-circle mb-3 border">
+                                        <FaCrown size={28} className="text-muted opacity-50" />
+                                    </div>
+                                    <h6 className="fw-bold text-dark">Gallery Locked</h6>
+                                    <p className="text-muted small mb-4 px-2">Your subscription has expired. Client selection links and downloads are currently disabled.</p>
+                                    <Button as={Link} to="/wallet" variant="dark" className="w-100 rounded-pill fw-bold shadow-sm">
+                                        View Subscription Plans
+                                    </Button>
+                                </div>
+                            ) : proofingStatus === 'disabled' ? (
                                 <div className="text-center">
                                     <p className="text-muted small mb-3">Allow the client to privately select photos for final delivery or albums.</p>
                                     <Button variant="outline-success" className="w-100 rounded-pill fw-bold small" onClick={handleEnableProofing}>
@@ -622,6 +648,7 @@ const EventWorkspace = () => {
                                         {proofingStatus === 'submitted' && <span className="badge bg-success rounded-pill">Selection Complete ✅</span>}
                                         {proofingStatus === 'unlock_requested' && <span className="badge bg-warning text-dark rounded-pill">Unlock Requested ⚠️</span>}
                                     </div>
+                                    {/* ... The rest of your existing Proofing Card logic remains untouched ... */}
                                     {proofingStatus === 'unlock_requested' && (
                                         <div className="bg-warning bg-opacity-10 border border-warning rounded-3 p-3 mb-3">
                                             <p className="small fw-bold text-dark mb-1">Reason for unlock:</p>

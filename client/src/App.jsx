@@ -23,8 +23,9 @@ const AppLayout = ({ studio, setStudio, children }) => {
   const isPublicRoute = location.pathname.startsWith('/gallery') ||
     location.pathname.startsWith('/collection') ||
     location.pathname.startsWith('/reset-password') ||
-    location.pathname === '/auth';
-    location.pathname.startsWith('/join')
+    location.pathname === '/auth' ||
+    location.pathname.startsWith('/join');
+    
 
   return (
     <div className="App bg-light min-vh-100">

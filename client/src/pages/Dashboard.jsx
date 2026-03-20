@@ -1,12 +1,13 @@
 import React, { useState, useEffect } from 'react';
 import { Container, Row, Col, Card, Button, Spinner, Modal, Form, Badge, Dropdown } from 'react-bootstrap';
 import { Link, useNavigate } from 'react-router-dom';
-import { FaFolderOpen, FaArchive, FaWallet, FaUsers, FaCameraRetro, FaLink, FaEllipsisV, FaTrash, FaPlus, FaArrowRight, FaCalendarAlt, FaClock, FaLock, FaCheckCircle } from 'react-icons/fa';
+import { FaFolderOpen, FaArchive, FaWallet, FaUsers, FaCameraRetro, FaLink, FaEllipsisV, FaTrash, FaPlus, FaArrowRight, FaCalendarAlt, FaClock, FaLock, FaCheckCircle, FaCrown } from 'react-icons/fa';
 import toast from 'react-hot-toast';
 
 const Dashboard = ({ studio, setStudio }) => {
     const [events, setEvents] = useState([]);
     const [wallet, setWallet] = useState(0);
+    const [tier, setTier] = useState('starter');
     const [totalGuests, setTotalGuests] = useState(0);
     const [isLoading, setIsLoading] = useState(true);
     
@@ -38,6 +39,7 @@ const Dashboard = ({ studio, setStudio }) => {
             if (walletRes.ok) {
                 const walletData = await walletRes.json();
                 setWallet(walletData.credits);
+                setTier(walletData.tier || 'starter'); // <-- Capture the tier!
             }
 
             if (leadsRes.ok) {
@@ -174,10 +176,19 @@ const Dashboard = ({ studio, setStudio }) => {
         <Container className="py-5 d-flex flex-column min-vh-100 font-sans">
             <div className="flex-grow-1">
                 {/* --- HERO SECTION --- */}
+               {/* --- HERO SECTION --- */}
                 <Row className="mb-5 align-items-center">
                     <Col lg={8}>
-                        <h1 className="fw-bold text-dark mb-1">Welcome back, {studioData.studio_name}</h1>
-                        <p className="text-muted fs-5">Manage your AI galleries and client selections.</p>
+                        <div className="d-flex align-items-center gap-3 flex-wrap mb-1">
+                            <h1 className="fw-bold text-dark mb-0">Welcome back, {studioData.studio_name}</h1>
+                            
+                            {/* --- THE SAAS TIER BADGES --- */}
+                            {tier === 'vip' && <Badge bg="warning" text="dark" className="fs-6 rounded-pill shadow-sm py-2 px-3"><FaCrown className="me-1"/> Agency VIP</Badge>}
+                            {tier === 'pro' && <Badge bg="primary" className="fs-6 rounded-pill shadow-sm py-2 px-3">Studio Pro</Badge>}
+                            {tier === 'starter' && <Badge bg="secondary" className="fs-6 rounded-pill shadow-sm py-2 px-3">Starter</Badge>}
+                        </div>
+                        
+                        <p className="text-muted fs-5 mt-2">Manage your AI galleries and client selections.</p>
                     </Col>
                     <Col lg={4} className="text-lg-end mt-3 mt-lg-0">
                         <Button

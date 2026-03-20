@@ -16,6 +16,7 @@ const multer = require('multer');
 const fs = require('fs');
 const path = require('path');
 const cron = require('node-cron');
+const archiver = require('archiver');
 
 const app = express();
 
@@ -151,23 +152,23 @@ app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
 // GET Smart Storage Limits & Usage
 app.get('/api/events/:id/storage', verifyToken, async (req, res) => {
     try {
-        // 1. Get Event Type and Studio Tier
+        // 1. Fetch storage_limit_gb from the database
         const [eventRows] = await db.promise().query(
-            'SELECT e.project_type, s.tier, s.id as studio_id FROM events e JOIN studios s ON e.studio_id = s.id WHERE e.id = ?',
+            'SELECT e.project_type, e.storage_limit_gb, s.tier, s.id as studio_id FROM events e JOIN studios s ON e.studio_id = s.id WHERE e.id = ?',
             [req.params.id]
         );
 
         if (eventRows.length === 0) return res.status(404).json({ error: 'Project not found' });
-        const { project_type, tier, studio_id } = eventRows[0];
+        const { project_type, storage_limit_gb, tier, studio_id } = eventRows[0];
 
         let usedBytes = 0;
         let limitBytes = 0;
 
-        // 2. LOGIC FOR AI MATCHMAKING (Per-Event Limit)
+        // 2. LOGIC FOR AI MATCHMAKING (Reads the Dynamic Limit!)
         if (project_type === 'ai_match') {
-            limitBytes = 30 * 1024 * 1024 * 1024; // 30GB Limit
+            // Converts the GB from the database into Bytes for the UI bar (Defaults to 30)
+            limitBytes = (storage_limit_gb || 30) * 1024 * 1024 * 1024;
 
-            // Calculate storage used ONLY in this specific event
             const [usageRows] = await db.promise().query(
                 'SELECT SUM(file_size) as total FROM photos WHERE event_id = ?',
                 [req.params.id]
@@ -248,16 +249,17 @@ app.post('/api/events/:id/upload', verifyToken, enforceTimeLock, upload.array('p
     // --- ADD THIS BLOCK AT THE START OF YOUR UPLOAD ROUTE ---
     // Verify Storage Limits before uploading
     const [eventCheck] = await db.promise().query(
-        'SELECT e.project_type, s.tier, s.id as studio_id FROM events e JOIN studios s ON e.studio_id = s.id WHERE e.id = ?',
+        'SELECT e.project_type, e.storage_limit_gb, s.tier, s.id as studio_id FROM events e JOIN studios s ON e.studio_id = s.id WHERE e.id = ?',
         [req.params.id]
     );
-    const { project_type, tier, studio_id } = eventCheck[0];
+    const { project_type, storage_limit_gb, tier, studio_id } = eventCheck[0];
 
     let limitBytes = 0;
     let currentUsage = 0;
 
     if (project_type === 'ai_match') {
-        limitBytes = 30 * 1024 * 1024 * 1024;
+        // Now checks the specific event's upgraded capacity!
+        limitBytes = (storage_limit_gb || 30) * 1024 * 1024 * 1024;
         const [usage] = await db.promise().query('SELECT SUM(file_size) as total FROM photos WHERE event_id = ?', [req.params.id]);
         currentUsage = usage[0].total || 0;
     } else {
@@ -319,10 +321,10 @@ app.post('/api/events/:id/upload', verifyToken, enforceTimeLock, upload.array('p
 
                 const fileUrl = `${baseUrl}/uploads/events/${eventId}/${file.filename}`;
 
-                // Save to database WITH original filename
+                // Save to database WITH original filename AND file size!
                 await db.promise().query(
-                    `INSERT INTO photos (event_id, drive_file_id, drive_url, original_filename, is_processed) VALUES (?, ?, ?, ?, 0)`,
-                    [eventId, file.filename, fileUrl, file.originalname]
+                    `INSERT INTO photos (event_id, drive_file_id, drive_url, original_filename, is_processed, file_size) VALUES (?, ?, ?, ?, 0, ?)`,
+                    [eventId, file.filename, fileUrl, file.originalname, file.size]
                 );
             }
 
@@ -522,11 +524,12 @@ app.get('/api/events/:id', verifyToken, async (req, res) => {
 // ==========================================
 
 // 1. Get the Proofing Gallery (For the Client)
+// 1. Get the Proofing Gallery (For the Client)
 app.get('/api/proofing/:id', async (req, res) => {
     try {
         const [eventRows] = await db.promise().query(
             `SELECT e.id, e.name, e.proofing_status, e.proofing_notes, 
-                    s.studio_name, s.brand_color, s.watermark_text 
+                    s.studio_name, s.brand_color, s.watermark_text, s.tier 
              FROM events e 
              JOIN studios s ON e.studio_id = s.id 
              WHERE e.id = ?`,
@@ -536,7 +539,13 @@ app.get('/api/proofing/:id', async (req, res) => {
         if (eventRows.length === 0) return res.status(404).json({ error: 'Event not found' });
 
         const event = eventRows[0];
-        // Security check: Block access if the photographer hasn't turned it on
+
+        // SECURITY CHECK 1: Is the Subscription Expired?
+        if (event.tier === 'starter') {
+            return res.status(403).json({ error: 'This gallery is temporarily unavailable.' });
+        }
+
+        // SECURITY CHECK 2: Has the photographer disabled it?
         if (event.proofing_status === 'disabled' || !event.proofing_status) {
             return res.status(403).json({ error: 'Proofing is not enabled for this event.' });
         }
@@ -818,7 +827,7 @@ app.post('/api/events/:id/sync', verifyToken, async (req, res) => {
     }
 });
 
-// Upgrade Event Photo Limit (+1000 Capacity, Costs 1 Credit)
+// Upgrade Event Storage Capacity (+30GB, Costs 1 Credit)
 app.post('/api/events/:id/upgrade', verifyToken, async (req, res) => {
     const eventId = req.params.id;
     const studioId = req.studio.id;
@@ -828,13 +837,16 @@ app.post('/api/events/:id/upgrade', verifyToken, async (req, res) => {
         if (studioData[0].event_credits < 1) return res.status(403).json({ error: 'Insufficient credits to upgrade.' });
 
         await db.promise().query('UPDATE studios SET event_credits = event_credits - 1 WHERE id = ?', [studioId]);
-        await db.promise().query('UPDATE events SET photo_limit = photo_limit + 1000 WHERE id = ?', [eventId]);
+
+        // Add 30 GB to the event's specific storage limit!
+        await db.promise().query('UPDATE events SET storage_limit_gb = storage_limit_gb + 30 WHERE id = ?', [eventId]);
+
         await db.promise().query(
             'INSERT INTO credit_transactions (studio_id, amount, transaction_type, description) VALUES (?, ?, ?, ?)',
-            [studioId, -1, 'LIMIT_UPGRADE', `Added 1000 photo capacity to Event #${eventId}`]
+            [studioId, -1, 'LIMIT_UPGRADE', `Added 30GB storage capacity to Event #${eventId}`]
         );
 
-        res.status(200).json({ message: 'Capacity increased by 1000 photos!' });
+        res.status(200).json({ message: 'Storage capacity increased by 30GB!' });
     } catch (error) {
         res.status(500).json({ error: 'Failed to upgrade limit.' });
     }
@@ -895,16 +907,23 @@ app.post('/api/studios/login', async (req, res) => {
     const { email, password } = req.body;
     try {
         const [studios] = await db.promise().query(
-            'SELECT id, studio_name, email, whatsapp_number, brand_color, watermark_text, event_credits, password_hash, role FROM studios WHERE email = ?',
+            'SELECT id, studio_name, email, whatsapp_number, brand_color, watermark_text, event_credits, password_hash, role, tier, subscription_expires_at FROM studios WHERE email = ?',
             [email]
         );
         if (studios.length === 0) return res.status(401).json({ error: 'Invalid email or password.' });
+
 
         const studio = studios[0];
 
         const isMatch = await bcrypt.compare(password, studio.password_hash);
         if (!isMatch) return res.status(401).json({ error: 'Invalid email or password.' });
-
+        // --- NEW: DYNAMIC SUBSCRIPTION EXPIRATION CHECK ---
+        if (studio.tier !== 'starter' && studio.subscription_expires_at && new Date(studio.subscription_expires_at) < new Date()) {
+            console.log(`[AUTH] Studio ${studio.email} subscription expired. Demoting to Starter.`);
+            studio.tier = 'starter';
+            studio.subscription_expires_at = null;
+            await db.promise().query("UPDATE studios SET tier = 'starter', subscription_expires_at = NULL WHERE id = ?", [studio.id]);
+        }
         // --- NEW: Generate the Cryptographic JWT Token ---
         const token = jwt.sign(
             { id: studio.id, email: email, role: studio.role }, // <-- Added role here!
@@ -980,8 +999,11 @@ app.post('/api/studios/forgot-password', async (req, res) => {
         const transporter = nodemailer.createTransport({
             host: process.env.SMTP_HOST,
             port: process.env.SMTP_PORT,
-            secure: false,
-            auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS }
+            secure: process.env.SMTP_PORT == 465,
+            auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+            tls: {
+                rejectUnauthorized: false
+            }
         });
 
         await transporter.sendMail({
@@ -1053,7 +1075,7 @@ app.put('/api/studios/settings', verifyToken, async (req, res) => {
 app.get('/api/studios/:id/wallet', verifyToken, async (req, res) => {
     const secureStudioId = req.studio.id; // <-- Ignore req.params.id!
     try {
-        const [studioData] = await db.promise().query('SELECT event_credits, tier FROM studios WHERE id = ?', [secureStudioId]);
+        const [studioData] = await db.promise().query('SELECT event_credits, tier, subscription_expires_at FROM studios WHERE id = ?', [secureStudioId]);
         if (studioData.length === 0) return res.status(404).json({ error: 'Studio not found.' });
 
         const [transactions] = await db.promise().query(
@@ -1064,6 +1086,7 @@ app.get('/api/studios/:id/wallet', verifyToken, async (req, res) => {
         res.status(200).json({
             credits: studioData[0].event_credits,
             tier: studioData[0].tier,
+            expiresAt: studioData[0].subscription_expires_at, // <-- NEW
             transactions
         });
     } catch (err) {
@@ -1082,6 +1105,17 @@ app.get('/api/store/packs', verifyToken, async (req, res) => {
         res.status(200).json(packs);
     } catch (err) {
         res.status(500).json({ error: 'Failed to load store packages.' });
+    }
+});
+// Get active subscription plans for the Wallet page
+app.get('/api/store/subscriptions', verifyToken, async (req, res) => {
+    try {
+        const [plans] = await db.promise().query(
+            'SELECT * FROM subscription_plans WHERE is_active = TRUE ORDER BY price_in_inr ASC'
+        );
+        res.status(200).json(plans);
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to load subscription plans.' });
     }
 });
 // 1.5 Verify Coupon & Calculate Math (For the Frontend UI)
@@ -1119,65 +1153,60 @@ app.post('/api/studios/verify-coupon', verifyToken, async (req, res) => {
         res.status(500).json({ error: 'Failed to verify coupon.' });
     }
 });
-// 1. Create the Order (SECURE STOREFRONT ENGINE)
+// 1. Create the Order (SECURE HYBRID STOREFRONT ENGINE)
 app.post('/api/studios/create-order', verifyToken, async (req, res) => {
-    const { packId, couponCode } = req.body;
+    const { packId, planId, couponCode } = req.body;
     const secureStudioId = req.studio.id;
 
     try {
-        // --- NEW: Fetch the Studio's true tier from the Database ---
         const [studioData] = await db.promise().query('SELECT tier FROM studios WHERE id = ?', [secureStudioId]);
         const tier = studioData[0].tier;
 
-        // 1. Fetch the True Price from the Database
-        const [packs] = await db.promise().query('SELECT * FROM credit_packs WHERE id = ? AND is_active = TRUE', [packId]);
-        if (packs.length === 0) return res.status(400).json({ error: 'Invalid or inactive credit pack.' });
+        let finalPriceInINR = 0;
+        let itemName = "";
+        let isSubscription = false;
 
-        const pack = packs[0];
+        // --- PATH A: BUYING A CREDIT PACK ---
+        if (packId) {
+            const [packs] = await db.promise().query('SELECT * FROM credit_packs WHERE id = ? AND is_active = TRUE', [packId]);
+            if (packs.length === 0) return res.status(400).json({ error: 'Invalid credit pack.' });
 
-        // --- NEW: SECURE VIP PRICING LOGIC ---
-        // Start with the normal price, but if they are VIP and a VIP price exists, overwrite it!
-        let finalPriceInINR = pack.price_in_inr;
-        if (tier === 'vip' && pack.vip_price_in_inr !== null) {
-            finalPriceInINR = pack.vip_price_in_inr;
+            itemName = packs[0].name;
+            finalPriceInINR = packs[0].price_in_inr;
+
+            // VIP Pricing Logic
+            if (tier === 'vip' && packs[0].vip_price_in_inr !== null) {
+                finalPriceInINR = packs[0].vip_price_in_inr;
+            }
+
+            // Coupon Logic (Only applying to Credit Packs for V1)
+            if (couponCode) {
+                const [coupons] = await db.promise().query('SELECT * FROM coupons WHERE code = ? AND is_active = TRUE', [couponCode]);
+                if (coupons.length > 0) {
+                    const coupon = coupons[0];
+                    if (coupon.expires_at && new Date(coupon.expires_at) < new Date()) return res.status(400).json({ error: 'Coupon expired.' });
+                    if (coupon.max_uses !== null && coupon.current_uses >= coupon.max_uses) return res.status(400).json({ error: 'Usage limit reached.' });
+                    if (coupon.allowed_studio_id !== null && coupon.allowed_studio_id !== secureStudioId) return res.status(403).json({ error: 'Not valid for your account.' });
+                    if (coupon.allowed_pack_id !== null && coupon.allowed_pack_id !== packId) return res.status(403).json({ error: 'Not valid for this package.' });
+
+                    const discountApplied = (finalPriceInINR * coupon.discount_percent) / 100;
+                    finalPriceInINR = Math.max(0, finalPriceInINR - discountApplied);
+                }
+            }
+        }
+        // --- PATH B: BUYING A SUBSCRIPTION PLAN ---
+        else if (planId) {
+            isSubscription = true;
+            const [plans] = await db.promise().query('SELECT * FROM subscription_plans WHERE id = ? AND is_active = TRUE', [planId]);
+            if (plans.length === 0) return res.status(400).json({ error: 'Invalid subscription plan.' });
+
+            itemName = plans[0].name;
+            finalPriceInINR = plans[0].price_in_inr;
+        } else {
+            return res.status(400).json({ error: 'No item selected.' });
         }
 
-        let discountApplied = 0;
-
-        // 2. Apply Coupon Math (If they provided one)
-        if (couponCode) {
-            const [coupons] = await db.promise().query('SELECT * FROM coupons WHERE code = ? AND is_active = TRUE', [couponCode]);
-
-            if (coupons.length === 0) {
-                return res.status(400).json({ error: 'Invalid coupon code.' });
-            }
-
-            const coupon = coupons[0];
-
-            // A. Security Check: Is it expired?
-            if (coupon.expires_at && new Date(coupon.expires_at) < new Date()) {
-                return res.status(400).json({ error: 'This coupon has expired.' });
-            }
-
-            // B. Security Check: Is it maxed out?
-            if (coupon.max_uses !== null && coupon.current_uses >= coupon.max_uses) {
-                return res.status(400).json({ error: 'This coupon has reached its usage limit.' });
-            }
-
-            // C. THE VIP CHECK: Is this coupon locked to a specific studio?
-            if (coupon.allowed_studio_id !== null && coupon.allowed_studio_id !== secureStudioId) {
-                return res.status(403).json({ error: 'This coupon is not valid for your account.' });
-            }
-            // THE VIP CHECK 2: Is this coupon locked to a specific package?
-            if (coupon.allowed_pack_id !== null && coupon.allowed_pack_id !== packId) {
-                return res.status(403).json({ error: 'This coupon is not valid for the selected package.' });
-            }
-            // D. Calculate the Discount
-            discountApplied = (finalPriceInINR * coupon.discount_percent) / 100;
-            finalPriceInINR = Math.max(0, finalPriceInINR - discountApplied); // Prevent negative numbers!
-        }
-
-        // 3. Create the Razorpay Order
+        // Create Razorpay Order
         const instance = new Razorpay({
             key_id: process.env.RAZORPAY_KEY_ID,
             key_secret: process.env.RAZORPAY_KEY_SECRET,
@@ -1213,17 +1242,15 @@ app.post('/api/studios/create-order', verifyToken, async (req, res) => {
             amount: amountInPaise,
             currency: "INR",
             receipt: `order_${secureStudioId.substring(0, 8)}_${Date.now()}`,
-            notes: { packId: packId, couponCode: couponCode || '' } // <-- NEW: SECURE PAYLOAD
+            // SECURE PAYLOAD: Tell Razorpay exactly what we are buying so the verify route knows!
+            notes: { packId: packId || '', planId: planId || '', couponCode: couponCode || '' }
         };
         const order = await instance.orders.create(options);
 
-        // Send back the order + receipt details to React
         res.json({
             ...order,
-            originalPrice: pack.price_in_inr,
-            discount: discountApplied,
             finalPrice: finalPriceInINR,
-            packDetails: pack
+            itemName: itemName
         });
 
     } catch (error) {
@@ -1232,63 +1259,142 @@ app.post('/api/studios/create-order', verifyToken, async (req, res) => {
     }
 });
 
-// 2. Verify the Payment & Grant Custom Credits
-// 2. Verify the Payment & Grant Custom Credits (SECURE)
+// 2. Verify the Payment (SECURE HYBRID ENGINE + FINANCIAL TRACKING)
+// 2. Verify the Payment (SECURE HYBRID ENGINE + FINANCIAL TRACKING + RECEIPTS)
 app.post('/api/studios/verify-payment', verifyToken, async (req, res) => {
     const secureStudioId = req.studio.id;
 
     try {
-        const {
-            razorpay_order_id,
-            razorpay_payment_id,
-            razorpay_signature
-        } = req.body;
+        const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
 
-        // 1. Verify Signature (Ensures the payment actually happened)
+        // 1. Verify Signature
         const sign = razorpay_order_id + "|" + razorpay_payment_id;
-        const expectedSign = crypto
-            .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-            .update(sign.toString())
-            .digest("hex");
+        const expectedSign = crypto.createHmac("sha256", process.env.RAZORPAY_KEY_SECRET).update(sign.toString()).digest("hex");
 
-        if (razorpay_signature !== expectedSign) {
-            return res.status(400).json({ error: "Invalid payment signature!" });
-        }
+        if (razorpay_signature !== expectedSign) return res.status(400).json({ error: "Invalid payment signature!" });
 
-        // 2. THE SECURITY FIX: Fetch the true order details straight from Razorpay's secure servers
-        const instance = new Razorpay({
-            key_id: process.env.RAZORPAY_KEY_ID,
-            key_secret: process.env.RAZORPAY_KEY_SECRET
-        });
-
+        // 2. Fetch True Order Data
+        const instance = new Razorpay({ key_id: process.env.RAZORPAY_KEY_ID, key_secret: process.env.RAZORPAY_KEY_SECRET });
         const razorpayOrder = await instance.orders.fetch(razorpay_order_id);
 
-        // Extract the un-hackable IDs that we hid inside the notes during order creation
-        const securePackId = razorpayOrder.notes.packId;
-        const secureCouponCode = razorpayOrder.notes.couponCode;
+        const { packId, planId, couponCode } = razorpayOrder.notes;
+        const amountPaidInINR = razorpayOrder.amount / 100;
 
-        // 3. Look up the Pack to see how many credits to give
-        const [packs] = await db.promise().query('SELECT credits, name FROM credit_packs WHERE id = ?', [securePackId]);
-        if (packs.length === 0) return res.status(400).json({ error: 'Pack not found.' });
+        let itemName = "Picfolio Purchase";
+        let responsePayload = {};
 
-        const creditsToBuy = packs[0].credits;
-        const packName = packs[0].name;
+        // --- PATH A: FULFILL CREDIT PACK ---
+        if (packId) {
+            const [packs] = await db.promise().query('SELECT credits, name FROM credit_packs WHERE id = ?', [packId]);
+            if (packs.length === 0) return res.status(400).json({ error: 'Pack not found.' });
 
-        // 4. Grant the credits!
-        await db.promise().query('UPDATE studios SET event_credits = event_credits + ? WHERE id = ?', [creditsToBuy, secureStudioId]);
+            itemName = packs[0].name;
 
-        // 5. Log the transaction
-        await db.promise().query(
-            'INSERT INTO credit_transactions (studio_id, amount, transaction_type, description) VALUES (?, ?, ?, ?)',
-            [secureStudioId, creditsToBuy, 'PURCHASE', `Purchased [${packName}] (Razorpay ID: ${razorpay_payment_id})`]
-        );
+            await db.promise().query('UPDATE studios SET event_credits = event_credits + ? WHERE id = ?', [packs[0].credits, secureStudioId]);
 
-        // 6. If they used a coupon, tick the usage counter up by 1 using the secure code
-        if (secureCouponCode && secureCouponCode.trim() !== '') {
-            await db.promise().query('UPDATE coupons SET current_uses = current_uses + 1 WHERE code = ?', [secureCouponCode]);
+            await db.promise().query(
+                'INSERT INTO credit_transactions (studio_id, amount, transaction_type, description, amount_inr) VALUES (?, ?, ?, ?, ?)',
+                [secureStudioId, packs[0].credits, 'PURCHASE', `Purchased [${itemName}] (ID: ${razorpay_payment_id})`, amountPaidInINR]
+            );
+
+            if (couponCode) await db.promise().query('UPDATE coupons SET current_uses = current_uses + 1 WHERE code = ?', [couponCode]);
+
+            responsePayload = { message: "Credits added successfully!", creditsAdded: packs[0].credits };
         }
 
-        res.status(200).json({ message: "Payment verified successfully!", creditsAdded: creditsToBuy });
+        // --- PATH B: FULFILL SUBSCRIPTION PLAN ---
+        else if (planId) {
+            const [plans] = await db.promise().query('SELECT name, tier, duration_months FROM subscription_plans WHERE id = ?', [planId]);
+            if (plans.length === 0) return res.status(400).json({ error: 'Plan not found.' });
+
+            const plan = plans[0];
+            itemName = plan.name;
+
+            await db.promise().query(
+                `UPDATE studios SET 
+                    tier = ?, 
+                    subscription_expires_at = DATE_ADD(NOW(), INTERVAL ? MONTH) 
+                 WHERE id = ?`,
+                [plan.tier, plan.duration_months, secureStudioId]
+            );
+
+            await db.promise().query(
+                'INSERT INTO credit_transactions (studio_id, amount, transaction_type, description, amount_inr) VALUES (?, 0, ?, ?, ?)',
+                [secureStudioId, 'SUBSCRIPTION', `Subscribed to [${itemName}] (ID: ${razorpay_payment_id})`, amountPaidInINR]
+            );
+
+            responsePayload = { message: "Subscription activated successfully!", newTier: plan.tier };
+        }
+
+        // --- 3. SEND AUTOMATED EMAIL RECEIPT (BACKGROUND WORKER) ---
+        setImmediate(async () => {
+            try {
+                // Fetch the studio's email and name
+                const [studioRows] = await db.promise().query('SELECT email, studio_name FROM studios WHERE id = ?', [secureStudioId]);
+
+                if (studioRows.length > 0) {
+                    const { email, studio_name } = studioRows[0];
+
+                    const transporter = nodemailer.createTransport({
+                        host: process.env.SMTP_HOST,
+                        port: process.env.SMTP_PORT,
+                        secure: false, // true for 465, false for other ports
+                        auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
+                        tls: {
+                            rejectUnauthorized: false
+                        }
+
+                    });
+
+                    // Build the sleek HTML receipt
+                    const receiptHtml = `
+                        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: auto; padding: 20px; border: 1px solid #eee; border-radius: 10px;">
+                            <h2 style="color: #0f172a; text-align: center;">Payment Receipt</h2>
+                            <p>Hi <strong>${studio_name}</strong>,</p>
+                            <p>Thank you for your purchase! Your account has been updated successfully. Here are your transaction details:</p>
+                            
+                            <table style="width: 100%; border-collapse: collapse; margin-top: 20px;">
+                                <tr style="background-color: #f8f9fa;">
+                                    <td style="padding: 12px; border-bottom: 1px solid #ddd;"><strong>Item:</strong></td>
+                                    <td style="padding: 12px; border-bottom: 1px solid #ddd; text-align: right;">${itemName}</td>
+                                </tr>
+                                <tr>
+                                    <td style="padding: 12px; border-bottom: 1px solid #ddd;"><strong>Amount Paid:</strong></td>
+                                    <td style="padding: 12px; border-bottom: 1px solid #ddd; text-align: right; color: #16a34a; font-weight: bold;">₹${amountPaidInINR.toLocaleString('en-IN')}</td>
+                                </tr>
+                                <tr style="background-color: #f8f9fa;">
+                                    <td style="padding: 12px; border-bottom: 1px solid #ddd;"><strong>Transaction ID:</strong></td>
+                                    <td style="padding: 12px; border-bottom: 1px solid #ddd; text-align: right; font-family: monospace;">${razorpay_payment_id}</td>
+                                </tr>
+                                <tr>
+                                    <td style="padding: 12px; border-bottom: 1px solid #ddd;"><strong>Date:</strong></td>
+                                    <td style="padding: 12px; border-bottom: 1px solid #ddd; text-align: right;">${new Date().toLocaleString('en-IN')}</td>
+                                </tr>
+                            </table>
+                            
+                            <p style="margin-top: 30px; font-size: 14px; color: #666; text-align: center;">
+                                If you have any questions regarding this transaction, please reply to this email to contact support.
+                            </p>
+                        </div>
+                    `;
+
+                    await transporter.sendMail({
+                        from: '"Picfolio Billing" <' + process.env.SMTP_USER + '>',
+                        to: email,
+                        subject: `Receipt for your purchase: ${itemName}`,
+                        html: receiptHtml
+                    });
+
+                    console.log(`[BILLING] Emailed receipt to ${email} for ₹${amountPaidInINR}`);
+                }
+            } catch (emailErr) {
+                console.error('[BILLING] Failed to send receipt email:', emailErr);
+            }
+        });
+
+        // 4. Respond instantly to the Frontend
+        return res.status(200).json(responsePayload);
+
     } catch (error) {
         console.error("Verification Error:", error);
         res.status(500).json({ error: "Internal Server Error during verification" });
@@ -1500,7 +1606,7 @@ app.post('/api/events/:id/match', verifyToken, async (req, res) => {
     try {
         // Use promises instead of callbacks to prevent crashes!
         const [photos] = await db.promise().query('SELECT id, drive_file_id FROM photos WHERE event_id = ? AND is_processed = FALSE', [eventId]);
-        
+
         if (photos.length === 0) return res.status(404).json({ error: 'No photos found to process.' });
 
         // 1. Immediately respond to React
@@ -1554,7 +1660,7 @@ app.post('/api/events/:id/match', verifyToken, async (req, res) => {
                 // EVENT LOOP YIELD
                 await new Promise(resolve => setTimeout(resolve, 600));
             }
-            
+
             // Mark event as started
             await db.promise().query(
                 'UPDATE events SET ai_started_at = NOW() WHERE id = ? AND ai_started_at IS NULL',
@@ -1607,7 +1713,7 @@ app.post('/api/events/:id/live-sync', verifyToken, async (req, res) => {
         // 4. Get ALL photos currently in Google Drive
         const driveResponse = await drive.files.list({
             q: `'${drive_folder_id}' in parents and mimeType contains 'image/' and trashed = false`,
-            fields: 'files(id, name, webViewLink)',
+            fields: 'files(id, name, webViewLink, size)',
             pageSize: 1000
         });
 
@@ -1800,11 +1906,56 @@ app.get('/api/init-aws', async (req, res) => {
 // 👑 ADMIN DASHBOARD ROUTES
 // ==========================================
 
+// --- ADMIN: Financial Overview & Metrics ---
+app.get('/api/admin/finances', verifyAdmin, async (req, res) => {
+    try {
+        // 1. Total All-Time Revenue (Sum of all INR collected)
+        const [revResult] = await db.promise().query('SELECT SUM(amount_inr) as total FROM credit_transactions');
+        const totalRevenue = revResult[0].total || 0;
+
+        // 2. Estimated Monthly Recurring Revenue (MRR)
+        // (Calculated loosely by summing subscription revenue from the last 30 days)
+        const [mrrResult] = await db.promise().query(`
+            SELECT SUM(amount_inr) as mrr 
+            FROM credit_transactions 
+            WHERE transaction_type = 'SUBSCRIPTION' AND created_at >= NOW() - INTERVAL 30 DAY
+        `);
+        const estimatedMRR = mrrResult[0].mrr || 0;
+
+        // 3. User Base Tier Breakdown
+        const [tierResult] = await db.promise().query('SELECT tier, COUNT(*) as count FROM studios GROUP BY tier');
+        const tierBreakdown = { starter: 0, pro: 0, vip: 0 };
+        tierResult.forEach(row => {
+            if (row.tier) tierBreakdown[row.tier] = row.count;
+        });
+
+        // 4. Recent Revenue Ledger (Top 10 latest payments)
+        const [recentTransactions] = await db.promise().query(`
+            SELECT t.amount_inr, t.transaction_type, t.description, t.created_at, s.studio_name 
+            FROM credit_transactions t
+            JOIN studios s ON t.studio_id = s.id
+            WHERE t.amount_inr > 0
+            ORDER BY t.created_at DESC 
+            LIMIT 10
+        `);
+
+        res.status(200).json({
+            totalRevenue,
+            estimatedMRR,
+            tierBreakdown,
+            recentTransactions
+        });
+    } catch (error) {
+        console.error("Finance Fetch Error:", error);
+        res.status(500).json({ error: 'Failed to load financial metrics.' });
+    }
+});
 // 1. Get All Studios (CRM)
 app.get('/api/admin/studios', verifyAdmin, async (req, res) => {
     try {
         const [studios] = await db.promise().query(
-            'SELECT id, studio_name, email, whatsapp_number, event_credits, created_at FROM studios ORDER BY created_at DESC'
+            // ADDED 'tier' right after event_credits
+            'SELECT id, studio_name, email, whatsapp_number, event_credits, tier, created_at FROM studios ORDER BY created_at DESC'
         );
         res.status(200).json(studios);
     } catch (err) {
@@ -1842,7 +1993,36 @@ app.get('/api/admin/packs', verifyAdmin, async (req, res) => {
         res.status(500).json({ error: 'Failed to fetch credit packs.' });
     }
 });
+// --- ADMIN: Get All Subscription Plans ---
+app.get('/api/admin/subscriptions', verifyAdmin, async (req, res) => {
+    try {
+        const [plans] = await db.promise().query('SELECT * FROM subscription_plans ORDER BY tier ASC, duration_months ASC');
+        res.status(200).json(plans);
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to fetch subscription plans.' });
+    }
+});
 
+// --- ADMIN: Create or Edit a Subscription Plan ---
+app.post('/api/admin/subscriptions', verifyAdmin, async (req, res) => {
+    const { id, name, tier, duration_months, price_in_inr, badge_text, is_active } = req.body;
+    try {
+        if (id) {
+            await db.promise().query(
+                'UPDATE subscription_plans SET name=?, tier=?, duration_months=?, price_in_inr=?, badge_text=?, is_active=? WHERE id=?',
+                [name, tier, duration_months, price_in_inr, badge_text || null, is_active, id]
+            );
+        } else {
+            await db.promise().query(
+                'INSERT INTO subscription_plans (id, name, tier, duration_months, price_in_inr, badge_text, is_active) VALUES (UUID(), ?, ?, ?, ?, ?, ?)',
+                [name, tier, duration_months, price_in_inr, badge_text || null, is_active]
+            );
+        }
+        res.status(200).json({ message: 'Subscription Plan saved successfully!' });
+    } catch (err) {
+        res.status(500).json({ error: 'Failed to save subscription plan.' });
+    }
+});
 // 3. Get All Coupons
 // 3. Get All Coupons
 app.get('/api/admin/coupons', verifyAdmin, async (req, res) => {
@@ -1925,7 +2105,28 @@ app.post('/api/admin/coupons', verifyAdmin, async (req, res) => {
         res.status(500).json({ error: 'Failed to save coupon.' });
     }
 });
+// ==========================================
+// 📉 SUBSCRIPTION EXPIRATION WORKER (Runs daily at Midnight)
+// ==========================================
+cron.schedule('0 0 * * *', async () => {
+    console.log('=== [CRON] Scanning for expired SaaS subscriptions ===');
+    try {
+        // Demote anyone whose expiration date has passed
+        const [result] = await db.promise().query(
+            `UPDATE studios 
+             SET tier = 'starter', subscription_expires_at = NULL 
+             WHERE tier != 'starter' AND subscription_expires_at < NOW()`
+        );
 
+        if (result.affectedRows > 0) {
+            console.log(`[CRON] Successfully demoted ${result.affectedRows} expired studios to 'Starter' tier.`);
+        } else {
+            console.log('[CRON] All active subscriptions are up to date.');
+        }
+    } catch (error) {
+        console.error('[CRON] Fatal error during subscription sweep:', error);
+    }
+});
 // ==========================================
 // 🧹 30-DAY AUTO-PURGE WORKER (Runs at 3:00 AM daily)
 // ==========================================

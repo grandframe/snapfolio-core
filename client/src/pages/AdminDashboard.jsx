@@ -1,27 +1,39 @@
 import React, { useState, useEffect } from 'react';
 import { Container, Row, Col, Card, Table, Button, Badge, Spinner, Modal, Form, Tab, Nav } from 'react-bootstrap';
-import { FaShieldAlt, FaUsers, FaBoxOpen, FaTicketAlt, FaPlus, FaEdit, FaGift, FaCopy, FaCrown } from 'react-icons/fa';
+import { FaShieldAlt, FaUsers, FaBoxOpen, FaTicketAlt, FaPlus, FaEdit, FaGift, FaCopy, FaCrown, FaRegCalendarAlt, FaChartLine, FaMoneyBillWave } from 'react-icons/fa';
 import toast from 'react-hot-toast';
 
 const AdminDashboard = () => {
-    const [activeTab, setActiveTab] = useState('studios');
+    // --- NEW: Default to the 'overview' tab ---
+    const [activeTab, setActiveTab] = useState('overview');
     const [loading, setLoading] = useState(true);
 
     const [studios, setStudios] = useState([]);
     const [packs, setPacks] = useState([]);
+    const [plans, setPlans] = useState([]); 
     const [coupons, setCoupons] = useState([]);
+    
+    // --- NEW: Financial State ---
+    const [finances, setFinances] = useState({
+        totalRevenue: 0,
+        estimatedMRR: 0,
+        tierBreakdown: { starter: 0, pro: 0, vip: 0 },
+        recentTransactions: []
+    });
 
     const [showGiftModal, setShowGiftModal] = useState(false);
     const [showPackModal, setShowPackModal] = useState(false);
+    const [showPlanModal, setShowPlanModal] = useState(false); 
     const [showCouponModal, setShowCouponModal] = useState(false);
 
     const [selectedStudio, setSelectedStudio] = useState(null);
     const [selectedPack, setSelectedPack] = useState(null);
+    const [selectedPlan, setSelectedPlan] = useState(null); 
     const [selectedCoupon, setSelectedCoupon] = useState(null);
 
     const [giftForm, setGiftForm] = useState({ amount: '', reason: '' });
-    // NEW: Added vip_price_in_inr
     const [packForm, setPackForm] = useState({ name: '', credits: '', price_in_inr: '', vip_price_in_inr: '', badge_text: '', is_active: true });
+    const [planForm, setPlanForm] = useState({ name: '', tier: 'pro', duration_months: 1, price_in_inr: '', badge_text: '', is_active: true });
     const [couponForm, setCouponForm] = useState({ code: '', discount_percent: '', max_uses: '', allowed_studio_id: '', allowed_pack_id: '', is_active: true });
 
     const fetchAdminData = async () => {
@@ -30,15 +42,21 @@ const AdminDashboard = () => {
         const headers = { 'Authorization': `Bearer ${token}` };
 
         try {
-            const [studiosRes, packsRes, couponsRes] = await Promise.all([
+            // --- NEW: Added the finances fetch request ---
+            const [studiosRes, packsRes, plansRes, couponsRes, financesRes] = await Promise.all([
                 fetch(`${import.meta.env.VITE_API_URL}/api/admin/studios`, { headers }),
                 fetch(`${import.meta.env.VITE_API_URL}/api/admin/packs`, { headers }),
-                fetch(`${import.meta.env.VITE_API_URL}/api/admin/coupons`, { headers })
+                fetch(`${import.meta.env.VITE_API_URL}/api/admin/subscriptions`, { headers }), 
+                fetch(`${import.meta.env.VITE_API_URL}/api/admin/coupons`, { headers }),
+                fetch(`${import.meta.env.VITE_API_URL}/api/admin/finances`, { headers }) 
             ]);
 
             if (studiosRes.ok) setStudios(await studiosRes.json());
             if (packsRes.ok) setPacks(await packsRes.json());
+            if (plansRes.ok) setPlans(await plansRes.json());
             if (couponsRes.ok) setCoupons(await couponsRes.json());
+            if (financesRes.ok) setFinances(await financesRes.json());
+
         } catch (error) {
             toast.error("Failed to load admin data.");
         } finally {
@@ -50,7 +68,6 @@ const AdminDashboard = () => {
         fetchAdminData();
     }, []);
 
-    // --- NEW: HANDLE TIER UPGRADE ---
     const handleTierChange = async (studioId, newTier) => {
         const toastId = toast.loading('Updating subscription tier...');
         try {
@@ -62,7 +79,7 @@ const AdminDashboard = () => {
             if (!res.ok) throw new Error('Failed to update tier');
             
             toast.success(`Upgraded to ${newTier.toUpperCase()}`, { id: toastId });
-            fetchAdminData(); // Refresh table to show new status
+            fetchAdminData(); 
         } catch (err) {
             toast.error('Update failed', { id: toastId });
         }
@@ -91,7 +108,6 @@ const AdminDashboard = () => {
         const toastId = toast.loading('Saving package...');
         try {
             const payload = { ...packForm, id: selectedPack?.id };
-            // Ensure empty vip price gets sent as null
             if (payload.vip_price_in_inr === '') payload.vip_price_in_inr = null; 
 
             const res = await fetch(`${import.meta.env.VITE_API_URL}/api/admin/packs`, {
@@ -104,6 +120,25 @@ const AdminDashboard = () => {
 
             toast.success(data.message, { id: toastId });
             setShowPackModal(false);
+            fetchAdminData();
+        } catch (err) { toast.error(err.message, { id: toastId }); }
+    };
+
+    const handlePlanSubmit = async (e) => {
+        e.preventDefault();
+        const toastId = toast.loading('Saving plan...');
+        try {
+            const payload = { ...planForm, id: selectedPlan?.id };
+            const res = await fetch(`${import.meta.env.VITE_API_URL}/api/admin/subscriptions`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${localStorage.getItem('picfolio_token')}` },
+                body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.error);
+
+            toast.success(data.message, { id: toastId });
+            setShowPlanModal(false);
             fetchAdminData();
         } catch (err) { toast.error(err.message, { id: toastId }); }
     };
@@ -133,6 +168,12 @@ const AdminDashboard = () => {
         setShowPackModal(true);
     };
 
+    const openPlanModal = (plan = null) => {
+        setSelectedPlan(plan);
+        setPlanForm(plan || { name: '', tier: 'pro', duration_months: 1, price_in_inr: '', badge_text: '', is_active: true });
+        setShowPlanModal(true);
+    };
+
     const openCouponModal = (coupon = null) => {
         setSelectedCoupon(coupon);
         setCouponForm(coupon || { code: '', discount_percent: '', max_uses: '', allowed_studio_id: '', allowed_pack_id: '', is_active: true });
@@ -147,14 +188,19 @@ const AdminDashboard = () => {
 
     if (loading) return <Container className="vh-100 d-flex align-items-center justify-content-center"><Spinner animation="border" variant="primary" /></Container>;
 
+    // Helpers to safely display user counts
+    const totalUsers = (finances.tierBreakdown?.starter || 0) + (finances.tierBreakdown?.pro || 0) + (finances.tierBreakdown?.vip || 0);
+
     return (
         <div className="bg-light min-vh-100 pb-5">
-            <div className="bg-dark text-white py-4 mb-4 shadow-sm">
+            <div className="bg-dark text-white py-4 mb-4 shadow-sm" style={{ background: 'linear-gradient(135deg, #1e293b 0%, #0f172a 100%)' }}>
                 <Container className="d-flex align-items-center gap-3">
-                    <FaShieldAlt size={32} className="text-warning" />
+                    <div className="p-3 bg-white bg-opacity-10 rounded-circle text-warning">
+                        <FaShieldAlt size={32} />
+                    </div>
                     <div>
-                        <h2 className="fw-bold mb-0">Admin Control Center</h2>
-                        <p className="mb-0 text-white-50">Manage users, storefront packages, and promotions</p>
+                        <h2 className="fw-bold mb-0">Admin Command Center</h2>
+                        <p className="mb-0 text-white-50">Manage SaaS metrics, users, and storefront packages</p>
                     </div>
                 </Container>
             </div>
@@ -163,8 +209,10 @@ const AdminDashboard = () => {
                 <Tab.Container activeKey={activeTab} onSelect={(k) => setActiveTab(k)}>
                     <Card className="border-0 shadow-sm rounded-4 overflow-hidden">
                         <Card.Header className="bg-white border-bottom-0 pt-3 pb-0 px-4">
-                            <Nav variant="pills" className="gap-2 pb-3">
+                            <Nav variant="pills" className="gap-2 pb-3 flex-nowrap overflow-auto" style={{ whiteSpace: 'nowrap' }}>
+                                <Nav.Item><Nav.Link eventKey="overview" className="rounded-pill d-flex align-items-center gap-2 fw-semibold px-4 cursor-pointer"><FaChartLine /> Financial Overview</Nav.Link></Nav.Item>
                                 <Nav.Item><Nav.Link eventKey="studios" className="rounded-pill d-flex align-items-center gap-2 fw-semibold px-4 cursor-pointer"><FaUsers /> Registered Studios</Nav.Link></Nav.Item>
+                                <Nav.Item><Nav.Link eventKey="plans" className="rounded-pill d-flex align-items-center gap-2 fw-semibold px-4 cursor-pointer"><FaRegCalendarAlt /> SaaS Plans</Nav.Link></Nav.Item> 
                                 <Nav.Item><Nav.Link eventKey="packs" className="rounded-pill d-flex align-items-center gap-2 fw-semibold px-4 cursor-pointer"><FaBoxOpen /> Store Packages</Nav.Link></Nav.Item>
                                 <Nav.Item><Nav.Link eventKey="coupons" className="rounded-pill d-flex align-items-center gap-2 fw-semibold px-4 cursor-pointer"><FaTicketAlt /> Promo Codes</Nav.Link></Nav.Item>
                             </Nav>
@@ -172,6 +220,96 @@ const AdminDashboard = () => {
 
                         <Card.Body className="p-0">
                             <Tab.Content>
+                                {/* --- NEW: FINANCIAL OVERVIEW TAB --- */}
+                                <Tab.Pane eventKey="overview" className="p-4 bg-light">
+                                    <Row className="g-4 mb-4">
+                                        {/* Total Revenue Card */}
+                                        <Col md={4}>
+                                            <Card className="border-0 shadow-sm rounded-4 h-100 bg-white hover-shadow transition-all">
+                                                <Card.Body className="p-4">
+                                                    <div className="d-flex align-items-center justify-content-between mb-4">
+                                                        <h6 className="fw-bold mb-0 text-muted text-uppercase tracking-wider">Total Revenue</h6>
+                                                        <div className="p-2 bg-success bg-opacity-10 rounded-circle text-success"><FaMoneyBillWave size={20} /></div>
+                                                    </div>
+                                                    <h2 className="display-6 fw-bold text-dark mb-0">₹{finances.totalRevenue.toLocaleString('en-IN')}</h2>
+                                                    <p className="small text-muted mt-2 mb-0">All-time lifetime earnings</p>
+                                                </Card.Body>
+                                            </Card>
+                                        </Col>
+
+                                        {/* MRR Card */}
+                                        <Col md={4}>
+                                            <Card className="border-0 shadow-sm rounded-4 h-100 bg-dark text-white hover-shadow transition-all">
+                                                <Card.Body className="p-4">
+                                                    <div className="d-flex align-items-center justify-content-between mb-4">
+                                                        <h6 className="fw-bold mb-0 text-white-50 text-uppercase tracking-wider">Estimated MRR</h6>
+                                                        <div className="p-2 bg-white bg-opacity-10 rounded-circle text-info"><FaChartLine size={20} /></div>
+                                                    </div>
+                                                    <h2 className="display-6 fw-bold text-white mb-0">₹{finances.estimatedMRR.toLocaleString('en-IN')}</h2>
+                                                    <p className="small text-white-50 mt-2 mb-0">Subscription revenue in last 30 days</p>
+                                                </Card.Body>
+                                            </Card>
+                                        </Col>
+
+                                        {/* Users Breakdown Card */}
+                                        <Col md={4}>
+                                            <Card className="border-0 shadow-sm rounded-4 h-100 bg-white hover-shadow transition-all">
+                                                <Card.Body className="p-4">
+                                                    <div className="d-flex align-items-center justify-content-between mb-4">
+                                                        <h6 className="fw-bold mb-0 text-muted text-uppercase tracking-wider">Active Studios</h6>
+                                                        <div className="p-2 bg-primary bg-opacity-10 rounded-circle text-primary"><FaUsers size={20} /></div>
+                                                    </div>
+                                                    
+                                                    <div className="d-flex justify-content-between align-items-center mb-2">
+                                                        <h2 className="display-6 fw-bold text-dark mb-0">{totalUsers}</h2>
+                                                        <div className="text-end">
+                                                            <Badge bg="warning" text="dark" className="d-block mb-1 px-3 py-1 shadow-sm"><FaCrown/> {finances.tierBreakdown?.vip || 0} VIP</Badge>
+                                                            <Badge bg="primary" className="d-block px-3 py-1 shadow-sm">{finances.tierBreakdown?.pro || 0} Pro</Badge>
+                                                        </div>
+                                                    </div>
+                                                    <p className="small text-muted mt-2 mb-0">{finances.tierBreakdown?.starter || 0} Starter Accounts (Free)</p>
+                                                </Card.Body>
+                                            </Card>
+                                        </Col>
+                                    </Row>
+
+                                    <h5 className="fw-bold text-dark mt-5 mb-3 px-1">Recent Revenue Ledger</h5>
+                                    <Card className="border-0 shadow-sm rounded-4 overflow-hidden">
+                                        <Table hover className="align-middle mb-0 bg-white">
+                                            <thead className="bg-light text-muted" style={{ fontSize: '0.85rem', textTransform: 'uppercase' }}>
+                                                <tr>
+                                                    <th className="px-4 py-3">Date</th>
+                                                    <th className="py-3">Studio Name</th>
+                                                    <th className="py-3">Description</th>
+                                                    <th className="py-3 text-center">Type</th>
+                                                    <th className="px-4 py-3 text-end">Amount (INR)</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {finances.recentTransactions && finances.recentTransactions.length > 0 ? (
+                                                    finances.recentTransactions.map((tx, idx) => (
+                                                        <tr key={idx}>
+                                                            <td className="px-4 text-muted small">{new Date(tx.created_at).toLocaleString()}</td>
+                                                            <td className="fw-bold text-dark">{tx.studio_name}</td>
+                                                            <td className="text-muted" style={{ maxWidth: '300px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                                                {tx.description}
+                                                            </td>
+                                                            <td className="text-center">
+                                                                <Badge bg={tx.transaction_type === 'SUBSCRIPTION' ? 'primary' : 'success'} className="rounded-pill px-3">
+                                                                    {tx.transaction_type}
+                                                                </Badge>
+                                                            </td>
+                                                            <td className="px-4 text-end fw-bold text-success fs-6">+ ₹{tx.amount_inr.toLocaleString('en-IN')}</td>
+                                                        </tr>
+                                                    ))
+                                                ) : (
+                                                    <tr><td colSpan="5" className="text-center py-5 text-muted">No revenue data yet. The money will show here soon!</td></tr>
+                                                )}
+                                            </tbody>
+                                        </Table>
+                                    </Card>
+                                </Tab.Pane>
+
                                 {/* --- STUDIOS TAB --- */}
                                 <Tab.Pane eventKey="studios">
                                     <div className="table-responsive">
@@ -180,7 +318,7 @@ const AdminDashboard = () => {
                                                 <tr>
                                                     <th className="px-4 py-3">Studio Name</th>
                                                     <th className="py-3">Contact Details</th>
-                                                    <th className="py-3 text-center">Subscription Tier</th> {/* NEW COLUMN */}
+                                                    <th className="py-3 text-center">Subscription Tier</th>
                                                     <th className="py-3 text-center">Wallet Balance</th>
                                                     <th className="py-3 text-center">Joined Date</th>
                                                     <th className="px-4 py-3 text-end">Actions</th>
@@ -200,7 +338,6 @@ const AdminDashboard = () => {
                                                             <small className="text-muted">{studio.whatsapp_number || 'No WhatsApp'}</small>
                                                         </td>
                                                         <td className="text-center">
-                                                            {/* --- NEW: TIER SELECTOR DROPDOWN --- */}
                                                             <Form.Select 
                                                                 size="sm"
                                                                 value={studio.tier || 'starter'} 
@@ -231,6 +368,55 @@ const AdminDashboard = () => {
                                     </div>
                                 </Tab.Pane>
 
+                                {/* --- SAAS PLANS TAB --- */}
+                                <Tab.Pane eventKey="plans">
+                                    <div className="d-flex justify-content-end p-3 bg-light border-bottom">
+                                        <Button variant="dark" className="rounded-pill d-flex align-items-center gap-2" onClick={() => openPlanModal()}>
+                                            <FaPlus /> Create Plan
+                                        </Button>
+                                    </div>
+                                    <div className="table-responsive">
+                                        <Table hover className="align-middle mb-0">
+                                            <thead className="bg-light text-muted" style={{ fontSize: '0.85rem', textTransform: 'uppercase' }}>
+                                                <tr>
+                                                    <th className="px-4 py-3">Plan Name</th>
+                                                    <th className="py-3 text-center">Tier Unlock</th>
+                                                    <th className="py-3 text-center">Duration</th>
+                                                    <th className="py-3 text-center">Price (INR)</th>
+                                                    <th className="py-3 text-center">Status</th>
+                                                    <th className="px-4 py-3 text-end">Edit</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {plans.map(plan => (
+                                                    <tr key={plan.id}>
+                                                        <td className="px-4 fw-bold">
+                                                            {plan.name} {plan.badge_text && <Badge bg="success" className="ms-2">{plan.badge_text}</Badge>}
+                                                        </td>
+                                                        <td className="text-center">
+                                                            <Badge bg={plan.tier === 'vip' ? 'warning' : 'primary'} text={plan.tier === 'vip' ? 'dark' : 'light'} className="rounded-pill px-3">
+                                                                {plan.tier.toUpperCase()}
+                                                            </Badge>
+                                                        </td>
+                                                        <td className="text-center fw-semibold text-muted">{plan.duration_months} Month(s)</td>
+                                                        <td className="text-center fw-bold">₹{plan.price_in_inr}</td>
+                                                        <td className="text-center">
+                                                            <Badge bg={plan.is_active ? "success" : "danger"} className="rounded-pill">
+                                                                {plan.is_active ? 'Active' : 'Hidden'}
+                                                            </Badge>
+                                                        </td>
+                                                        <td className="px-4 text-end">
+                                                            <Button variant="light" size="sm" className="rounded-circle shadow-sm" onClick={() => openPlanModal(plan)}>
+                                                                <FaEdit className="text-secondary" />
+                                                            </Button>
+                                                        </td>
+                                                    </tr>
+                                                ))}
+                                            </tbody>
+                                        </Table>
+                                    </div>
+                                </Tab.Pane>
+
                                 {/* --- PACKAGES TAB --- */}
                                 <Tab.Pane eventKey="packs">
                                     <div className="d-flex justify-content-end p-3 bg-light border-bottom">
@@ -245,7 +431,7 @@ const AdminDashboard = () => {
                                                     <th className="px-4 py-3">Package Name</th>
                                                     <th className="py-3 text-center">Credits Given</th>
                                                     <th className="py-3 text-center">Normal Price</th>
-                                                    <th className="py-3 text-center text-warning fw-bold"><FaCrown /> VIP Price</th> {/* NEW COLUMN */}
+                                                    <th className="py-3 text-center text-warning fw-bold"><FaCrown /> VIP Price</th>
                                                     <th className="py-3 text-center">Status</th>
                                                     <th className="px-4 py-3 text-end">Edit</th>
                                                 </tr>
@@ -278,9 +464,8 @@ const AdminDashboard = () => {
                                     </div>
                                 </Tab.Pane>
 
-                                {/* --- COUPONS TAB (Unchanged) --- */}
+                                {/* --- COUPONS TAB --- */}
                                 <Tab.Pane eventKey="coupons">
-                                    {/* ... (Keep your existing coupons mapping here, exactly as it was) ... */}
                                     <div className="d-flex justify-content-end p-3 bg-light border-bottom">
                                         <Button variant="dark" className="rounded-pill d-flex align-items-center gap-2" onClick={() => openCouponModal()}>
                                             <FaPlus /> Create Promo Code
@@ -305,8 +490,8 @@ const AdminDashboard = () => {
                                                         <td className="text-center fw-bold text-success">{coupon.discount_percent}% OFF</td>
                                                         <td className="text-center text-muted">{coupon.current_uses} / {coupon.max_uses === null ? '∞' : coupon.max_uses}</td>
                                                         <td className="text-center">
-                                                            {coupon.allowed_studio_name && <Badge bg="info" className="d-block mb-1">Studio: {coupon.allowed_studio_name}</Badge>}
-                                                            {coupon.allowed_pack_name && <Badge bg="secondary" className="d-block">Pack: {coupon.allowed_pack_name}</Badge>}
+                                                            {coupon.allowed_studio_name && <Badge bg="info" className="d-block mb-1 shadow-sm">Studio: {coupon.allowed_studio_name}</Badge>}
+                                                            {coupon.allowed_pack_name && <Badge bg="secondary" className="d-block shadow-sm">Pack: {coupon.allowed_pack_name}</Badge>}
                                                             {!coupon.allowed_studio_name && !coupon.allowed_pack_name && <span className="text-muted small">None (Public)</span>}
                                                         </td>
                                                         <td className="text-center">
@@ -342,43 +527,61 @@ const AdminDashboard = () => {
                 </Modal.Body>
             </Modal>
 
-            {/* --- EDITED: PACK MODAL WITH VIP PRICE --- */}
+            {/* --- SUBSCRIPTION PLAN MODAL --- */}
+            <Modal show={showPlanModal} onHide={() => setShowPlanModal(false)} centered size="lg">
+                <Modal.Header closeButton className="border-0 pb-0"><Modal.Title className="fw-bold">{selectedPlan ? 'Edit SaaS Plan' : 'Create SaaS Plan'}</Modal.Title></Modal.Header>
+                <Modal.Body>
+                    <Form onSubmit={handlePlanSubmit}>
+                        <Row className="g-3 mb-4">
+                            <Col md={6}>
+                                <Form.Group><Form.Label className="fw-semibold small">Plan Display Name</Form.Label><Form.Control type="text" required value={planForm.name} onChange={(e) => setPlanForm({ ...planForm, name: e.target.value })} placeholder="e.g. Studio Pro - Yearly" /></Form.Group>
+                            </Col>
+                            <Col md={6}>
+                                <Form.Group><Form.Label className="fw-semibold small">Promo Badge (Optional)</Form.Label><Form.Control type="text" value={planForm.badge_text} onChange={(e) => setPlanForm({ ...planForm, badge_text: e.target.value })} placeholder="e.g. Save 16%" /></Form.Group>
+                            </Col>
+                            <Col md={6}>
+                                <Form.Group>
+                                    <Form.Label className="fw-semibold small">Unlocks SaaS Tier</Form.Label>
+                                    <Form.Select value={planForm.tier} onChange={(e) => setPlanForm({ ...planForm, tier: e.target.value })}>
+                                        <option value="pro">Studio Pro</option>
+                                        <option value="vip">Agency VIP</option>
+                                    </Form.Select>
+                                </Form.Group>
+                            </Col>
+                            <Col md={6}>
+                                <Form.Group><Form.Label className="fw-semibold small">Duration (Months)</Form.Label><Form.Control type="number" required min="1" max="120" value={planForm.duration_months} onChange={(e) => setPlanForm({ ...planForm, duration_months: e.target.value })} /></Form.Group>
+                            </Col>
+                            <Col md={12}>
+                                <Form.Group><Form.Label className="fw-semibold small">Price (₹ INR)</Form.Label><Form.Control type="number" required value={planForm.price_in_inr} onChange={(e) => setPlanForm({ ...planForm, price_in_inr: e.target.value })} /></Form.Group>
+                            </Col>
+                            <Col md={12} className="mt-4">
+                                <Form.Check type="switch" id="active-switch-plan" label="Plan is Active (Visible on Wallet Page)" checked={planForm.is_active} onChange={(e) => setPlanForm({ ...planForm, is_active: e.target.checked })} />
+                            </Col>
+                        </Row>
+                        <Button type="submit" variant="dark" className="w-100 rounded-pill fw-bold py-2">Save SaaS Plan</Button>
+                    </Form>
+                </Modal.Body>
+            </Modal>
+
+            {/* --- PACK MODAL --- */}
             <Modal show={showPackModal} onHide={() => setShowPackModal(false)} centered size="lg">
                 <Modal.Header closeButton className="border-0 pb-0"><Modal.Title className="fw-bold">{selectedPack ? 'Edit Package' : 'Create New Package'}</Modal.Title></Modal.Header>
                 <Modal.Body>
                     <Form onSubmit={handlePackSubmit}>
                         <Row className="g-3 mb-4">
-                            <Col md={6}>
-                                <Form.Group><Form.Label className="fw-semibold small">Display Name</Form.Label><Form.Control type="text" required value={packForm.name} onChange={(e) => setPackForm({ ...packForm, name: e.target.value })} /></Form.Group>
-                            </Col>
-                            <Col md={6}>
-                                <Form.Group><Form.Label className="fw-semibold small">Promo Badge (Optional)</Form.Label><Form.Control type="text" value={packForm.badge_text} onChange={(e) => setPackForm({ ...packForm, badge_text: e.target.value })} /></Form.Group>
-                            </Col>
-                            <Col md={12}>
-                                <Form.Group><Form.Label className="fw-semibold small">Credits Provided</Form.Label><Form.Control type="number" required value={packForm.credits} onChange={(e) => setPackForm({ ...packForm, credits: e.target.value })} /></Form.Group>
-                            </Col>
-                            <Col md={6}>
-                                <Form.Group>
-                                    <Form.Label className="fw-semibold small">Normal Price (₹ INR)</Form.Label>
-                                    <Form.Control type="number" required value={packForm.price_in_inr} onChange={(e) => setPackForm({ ...packForm, price_in_inr: e.target.value })} />
-                                </Form.Group>
-                            </Col>
-                            <Col md={6}>
-                                <Form.Group>
-                                    <Form.Label className="fw-semibold small text-warning fw-bold"><FaCrown /> Agency VIP Price (₹ INR)</Form.Label>
-                                    <Form.Control type="number" placeholder="Leave blank for no discount" value={packForm.vip_price_in_inr || ''} onChange={(e) => setPackForm({ ...packForm, vip_price_in_inr: e.target.value })} />
-                                </Form.Group>
-                            </Col>
-                            <Col md={12} className="mt-4">
-                                <Form.Check type="switch" id="active-switch-pack" label="Package is Active (Visible in Store)" checked={packForm.is_active} onChange={(e) => setPackForm({ ...packForm, is_active: e.target.checked })} />
-                            </Col>
+                            <Col md={6}><Form.Group><Form.Label className="fw-semibold small">Display Name</Form.Label><Form.Control type="text" required value={packForm.name} onChange={(e) => setPackForm({ ...packForm, name: e.target.value })} /></Form.Group></Col>
+                            <Col md={6}><Form.Group><Form.Label className="fw-semibold small">Promo Badge (Optional)</Form.Label><Form.Control type="text" value={packForm.badge_text} onChange={(e) => setPackForm({ ...packForm, badge_text: e.target.value })} /></Form.Group></Col>
+                            <Col md={12}><Form.Group><Form.Label className="fw-semibold small">Credits Provided</Form.Label><Form.Control type="number" required value={packForm.credits} onChange={(e) => setPackForm({ ...packForm, credits: e.target.value })} /></Form.Group></Col>
+                            <Col md={6}><Form.Group><Form.Label className="fw-semibold small">Normal Price (₹ INR)</Form.Label><Form.Control type="number" required value={packForm.price_in_inr} onChange={(e) => setPackForm({ ...packForm, price_in_inr: e.target.value })} /></Form.Group></Col>
+                            <Col md={6}><Form.Group><Form.Label className="fw-semibold small text-warning fw-bold"><FaCrown /> Agency VIP Price (₹ INR)</Form.Label><Form.Control type="number" placeholder="Leave blank for no discount" value={packForm.vip_price_in_inr || ''} onChange={(e) => setPackForm({ ...packForm, vip_price_in_inr: e.target.value })} /></Form.Group></Col>
+                            <Col md={12} className="mt-4"><Form.Check type="switch" id="active-switch-pack" label="Package is Active (Visible in Store)" checked={packForm.is_active} onChange={(e) => setPackForm({ ...packForm, is_active: e.target.checked })} /></Col>
                         </Row>
                         <Button type="submit" variant="dark" className="w-100 rounded-pill fw-bold py-2">Save Package</Button>
                     </Form>
                 </Modal.Body>
             </Modal>
 
-            {/* --- COUPON MODAL (Unchanged) --- */}
+            {/* --- COUPON MODAL --- */}
             <Modal show={showCouponModal} onHide={() => setShowCouponModal(false)} centered size="lg">
                 <Modal.Header closeButton className="border-0 pb-0"><Modal.Title className="fw-bold">{selectedCoupon ? 'Edit Promo Code' : 'Create Promo Code'}</Modal.Title></Modal.Header>
                 <Modal.Body>
@@ -397,12 +600,18 @@ const AdminDashboard = () => {
                                     </Form.Select>
                                 </Form.Group>
                             </Col>
-                            <Col md={12}><Form.Check type="switch" id="active-switch-coupon" label="Coupon is Active" checked={couponForm.is_active} onChange={(e) => setCouponForm({ ...couponForm, is_active: e.target.checked })} /></Col>
+                            <Col md={12} className="mt-4"><Form.Check type="switch" id="active-switch-coupon" label="Coupon is Active" checked={couponForm.is_active} onChange={(e) => setCouponForm({ ...couponForm, is_active: e.target.checked })} /></Col>
                         </Row>
                         <Button type="submit" variant="dark" className="w-100 rounded-pill fw-bold py-2">Save Promo Code</Button>
                     </Form>
                 </Modal.Body>
             </Modal>
+
+            <style dangerouslySetInnerHTML={{__html: `
+                .hover-shadow { transition: all 0.3s ease; }
+                .hover-shadow:hover { transform: translateY(-5px); box-shadow: 0 10px 20px rgba(0,0,0,0.08) !important; }
+                .tracking-wider { letter-spacing: 0.1em; }
+            `}} />
         </div>
     );
 };
